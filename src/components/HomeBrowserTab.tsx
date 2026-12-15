@@ -371,8 +371,10 @@ export const HomeBrowserTab: React.FC<HomeBrowserTabProps> = ({
                     <div className="w-16 h-12 rounded-lg bg-slate-900 border border-sky-400/15 overflow-hidden flex items-center justify-center shrink-0">
                       {item.kind === 'image' ? (
                         <img
+                          key={item.url}
                           src={item.url}
                           alt={item.title}
+                          loading="lazy"
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />

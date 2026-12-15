@@ -26,7 +26,115 @@ interface MediaSafeDB extends DBSchema {
   };
 }
 
+export type StorageSyncEvent =
+  | {
+      scope: 'library';
+      action: 'upsert' | 'delete';
+      id: string;
+      senderId: string;
+      ts: number;
+    }
+  | {
+      scope: 'jobs';
+      action: 'upsert' | 'delete';
+      id: string;
+      senderId: string;
+      ts: number;
+    };
+
+const SYNC_CHANNEL_NAME = 'mediasafe-pro-sync';
+const STORAGE_FALLBACK_KEY = 'mediasafe-pro-sync-ping';
+const TAB_INSTANCE_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+
 let dbPromise: Promise<IDBPDatabase<MediaSafeDB>> | null = null;
+let sharedBroadcastChannel: BroadcastChannel | null = null;
+
+function getSyncChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') {
+    return null;
+  }
+  if (!sharedBroadcastChannel) {
+    try {
+      sharedBroadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    } catch {
+      return null;
+    }
+  }
+  return sharedBroadcastChannel;
+}
+
+function emitSyncEvent(
+  event:
+    | { scope: 'library'; action: 'upsert' | 'delete'; id: string }
+    | { scope: 'jobs'; action: 'upsert' | 'delete'; id: string }
+): void {
+  const payload: StorageSyncEvent = {
+    ...event,
+    senderId: TAB_INSTANCE_ID,
+    ts: Date.now(),
+  };
+
+  const channel = getSyncChannel();
+  if (channel) {
+    try {
+      channel.postMessage(payload);
+    } catch {
+      // ignore closed channel edge cases
+    }
+  }
+
+  try {
+    localStorage.setItem(STORAGE_FALLBACK_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota or private mode restrictions
+  }
+}
+
+export function subscribeStorageSync(
+  onSync: (event: StorageSyncEvent) => void
+): () => void {
+  if (typeof window === 'undefined') {
+    return () => {};
+  }
+
+  let channel: BroadcastChannel | null = null;
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      channel.onmessage = (msg: MessageEvent<StorageSyncEvent>) => {
+        const data = msg.data;
+        if (!data || data.senderId === TAB_INSTANCE_ID) return;
+        onSync(data);
+      };
+    } catch {
+      channel = null;
+    }
+  }
+
+  const handleStorageEvent = (ev: StorageEvent) => {
+    if (ev.key !== STORAGE_FALLBACK_KEY || !ev.newValue) return;
+    try {
+      const data = JSON.parse(ev.newValue) as StorageSyncEvent;
+      if (!data || data.senderId === TAB_INSTANCE_ID) return;
+      onSync(data);
+    } catch {
+      // ignore malformed storage payload
+    }
+  };
+
+  window.addEventListener('storage', handleStorageEvent);
+
+  return () => {
+    window.removeEventListener('storage', handleStorageEvent);
+    if (channel) {
+      channel.onmessage = null;
+      channel.close();
+    }
+  };
+}
 
 function getDb(): Promise<IDBPDatabase<MediaSafeDB>> {
   if (!dbPromise) {
@@ -57,6 +165,12 @@ function getDb(): Promise<IDBPDatabase<MediaSafeDB>> {
 export async function saveJob(job: DownloadJob): Promise<void> {
   const db = await getDb();
   await db.put('jobs', job);
+  emitSyncEvent({ scope: 'jobs', action: 'upsert', id: job.id });
+}
+
+export async function getJob(jobId: string): Promise<DownloadJob | undefined> {
+  const db = await getDb();
+  return db.get('jobs', jobId);
 }
 
 export async function getAllJobs(): Promise<DownloadJob[]> {
@@ -68,6 +182,7 @@ export async function getAllJobs(): Promise<DownloadJob[]> {
 export async function deleteJob(jobId: string): Promise<void> {
   const db = await getDb();
   await db.delete('jobs', jobId);
+  emitSyncEvent({ scope: 'jobs', action: 'delete', id: jobId });
 }
 
 export async function appendChunk(
@@ -102,6 +217,14 @@ export async function deleteChunksForJob(jobId: string): Promise<void> {
 export async function saveLibraryItem(item: LibraryItem): Promise<void> {
   const db = await getDb();
   await db.put('library', item);
+  emitSyncEvent({ scope: 'library', action: 'upsert', id: item.id });
+}
+
+export async function getLibraryItem(
+  id: string
+): Promise<LibraryItem | undefined> {
+  const db = await getDb();
+  return db.get('library', id);
 }
 
 export async function getAllLibraryItems(): Promise<LibraryItem[]> {
@@ -113,6 +236,7 @@ export async function getAllLibraryItems(): Promise<LibraryItem[]> {
 export async function deleteLibraryItem(id: string): Promise<void> {
   const db = await getDb();
   await db.delete('library', id);
+  emitSyncEvent({ scope: 'library', action: 'delete', id });
 }
 
 export async function getPreference<T>(key: string, fallback: T): Promise<T> {

@@ -159,6 +159,10 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     return () => cancelDebounce();
   }, [urlInput]);
 
+  useEffect(() => {
+    return () => cancelDebounce();
+  }, []);
+
   // Trigger 1: Direct onClick handler calling navigator.clipboard.readText() immediately for iOS gesture compliance
   const handlePasteClick = () => {
     setInspectError(null);
@@ -360,8 +364,10 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
             <div className="w-full sm:w-44 aspect-video rounded-xl overflow-hidden bg-slate-900 border border-sky-400/20 shrink-0 flex items-center justify-center">
               {inspected.thumbnail && !thumbFailed ? (
                 <img
+                  key={inspected.thumbnail}
                   src={inspected.thumbnail}
                   alt={inspected.title}
+                  loading="lazy"
                   referrerPolicy="no-referrer"
                   onError={() => setThumbFailed(true)}
                   className="w-full h-full object-cover"

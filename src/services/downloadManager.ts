@@ -30,12 +30,58 @@ function mergeUint8Arrays(arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
   return merged;
 }
 
+const PROXY_REQUIRED_HOST_SUFFIXES = [
+  'youtube.com',
+  'youtu.be',
+  'googlevideo.com',
+  'tiktok.com',
+  'tiktokcdn.com',
+  'tiktokcdn-us.com',
+  'tiktokcdn-eu.com',
+  'tiktokv.com',
+  'byteoversea.com',
+  'ibytedtos.com',
+  'instagram.com',
+  'cdninstagram.com',
+  'fbcdn.net',
+  'facebook.com',
+  'twimg.com',
+  'x.com',
+  'twitter.com',
+];
+
+function requiresProxyRelay(job: DownloadJob): boolean {
+  if (
+    job.clientHint === 'tiktok' ||
+    job.clientHint === 'ios' ||
+    job.clientHint === 'android' ||
+    Boolean(job.cookieToken)
+  ) {
+    return true;
+  }
+  try {
+    const host = new URL(job.directUrl).hostname.toLowerCase();
+    return PROXY_REQUIRED_HOST_SUFFIXES.some(
+      (s) => host === s || host.endsWith(`.${s}`)
+    );
+  } catch {
+    return true;
+  }
+}
+
 export function pauseDownloadJob(jobId: string): void {
   const controller = activeControllers.get(jobId);
   if (controller) {
     controller.abort();
     activeControllers.delete(jobId);
   }
+}
+
+export function cleanupAllActiveDownloads(): void {
+  for (const [, controller] of activeControllers.entries()) {
+    controller.abort();
+  }
+  activeControllers.clear();
 }
 
 export async function cancelDownloadJob(jobId: string): Promise<void> {
@@ -75,7 +121,7 @@ export async function startOrResumeDownload(
   await saveJob(currentJob);
   callbacks.onJobUpdate(currentJob);
 
-  const streamUrl = buildDownloadUrl({
+  const proxyStreamUrl = buildDownloadUrl({
     directUrl: currentJob.directUrl,
     filename: currentJob.title,
     ext: currentJob.ext || (currentJob.mode === 'audio' ? 'mp3' : 'mp4'),
@@ -89,10 +135,32 @@ export async function startOrResumeDownload(
       headers['Range'] = `bytes=${downloadedBytes}-`;
     }
 
-    const response = await fetch(streamUrl, {
-      headers,
-      signal: controller.signal,
-    });
+    let response: Response | null = null;
+    if (!requiresProxyRelay(currentJob)) {
+      try {
+        const directRes = await fetch(currentJob.directUrl, {
+          headers,
+          mode: 'cors',
+          signal: controller.signal,
+        });
+        if (directRes.ok || directRes.status === 206) {
+          response = directRes;
+        }
+      } catch (directErr) {
+        if (directErr instanceof DOMException && directErr.name === 'AbortError') {
+          throw directErr;
+        }
+        // Cross-origin server lacks CORS headers; fall back transparently to /api/download
+        response = null;
+      }
+    }
+
+    if (!response) {
+      response = await fetch(proxyStreamUrl, {
+        headers,
+        signal: controller.signal,
+      });
+    }
 
     if (!response.ok && response.status !== 206) {
       const errBody = await response.json().catch(() => ({}));

@@ -14,6 +14,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   cancelDownloadJob,
+  cleanupAllActiveDownloads,
   pauseDownloadJob,
   startOrResumeDownload,
 } from './services/downloadManager';
@@ -21,8 +22,11 @@ import {
   deleteLibraryItem,
   getAllJobs,
   getAllLibraryItems,
+  getJob,
+  getLibraryItem,
   getPreference,
   setPreference,
+  subscribeStorageSync,
 } from './services/storage';
 import type {
   DownloadJob,
@@ -68,6 +72,7 @@ export default function App() {
   }, [toastMessage]);
 
   useEffect(() => {
+    let cancelled = false;
     const sharedUrl = extractSharedUrlFromLocation();
     if (sharedUrl) {
       setExternalInspectUrl(sharedUrl);
@@ -82,6 +87,7 @@ export default function App() {
         getAllJobs(),
         getAllLibraryItems(),
       ]);
+      if (cancelled) return;
       if (!sharedUrl) {
         setActiveTab(savedTab);
       }
@@ -94,6 +100,45 @@ export default function App() {
       );
       setLibraryItems(savedLibrary);
     })();
+
+    const unsubscribeSync = subscribeStorageSync((event) => {
+      if (cancelled) return;
+
+      if (event.scope === 'library') {
+        if (event.action === 'delete') {
+          setLibraryItems((prev) => prev.filter((item) => item.id !== event.id));
+          return;
+        }
+        void getLibraryItem(event.id).then((item) => {
+          if (cancelled || !item) return;
+          setLibraryItems((prev) => {
+            const without = prev.filter((i) => i.id !== item.id);
+            return [item, ...without].sort((a, b) => b.createdAt - a.createdAt);
+          });
+        });
+        return;
+      }
+
+      if (event.scope === 'jobs') {
+        if (event.action === 'delete') {
+          setJobs((prev) => prev.filter((j) => j.id !== event.id));
+          return;
+        }
+        void getJob(event.id).then((job) => {
+          if (cancelled || !job) return;
+          setJobs((prev) => {
+            const without = prev.filter((j) => j.id !== job.id);
+            return [job, ...without].sort((a, b) => b.createdAt - a.createdAt);
+          });
+        });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribeSync();
+      cleanupAllActiveDownloads();
+    };
   }, []);
 
   const handleTabChange = (tab: TabId) => {
@@ -196,6 +241,11 @@ export default function App() {
   );
 
   const handlePauseJob = (jobId: string) => {
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId ? { ...j, status: 'paused', speedBps: 0 } : j
+      )
+    );
     pauseDownloadJob(jobId);
   };
 
@@ -207,14 +257,26 @@ export default function App() {
   };
 
   const handleCancelJob = async (jobId: string) => {
-    await cancelDownloadJob(jobId);
+    const prevSnapshot = jobs;
     setJobs((prev) => prev.filter((j) => j.id !== jobId));
+    try {
+      await cancelDownloadJob(jobId);
+    } catch {
+      setJobs(prevSnapshot);
+      showToast('تعذر إلغاء المهمة من قاعدة البيانات المحلية.');
+    }
   };
 
   const handleDeleteLibraryItem = async (id: string) => {
-    await deleteLibraryItem(id);
+    const prevSnapshot = libraryItems;
     setLibraryItems((prev) => prev.filter((i) => i.id !== id));
     showToast('تم حذف الملف من التخزين المحلي.');
+    try {
+      await deleteLibraryItem(id);
+    } catch {
+      setLibraryItems(prevSnapshot);
+      showToast('تعذر حذف الملف من قاعدة البيانات المحلية.');
+    }
   };
 
   const activeJobCount = jobs.filter(
@@ -295,7 +357,7 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'home' && (
+        <div className={activeTab === 'home' ? 'block' : 'hidden'}>
           <HomeBrowserTab
             onDirectAssetDownload={handleDirectAssetDownload}
             onOpenDirectUrl={(url) => {
@@ -303,9 +365,9 @@ export default function App() {
               handleTabChange('download');
             }}
           />
-        )}
+        </div>
 
-        {activeTab === 'download' && (
+        <div className={activeTab === 'download' ? 'block' : 'hidden'}>
           <DownloaderTab
             externalUrl={externalInspectUrl}
             onClearExternalUrl={() => setExternalInspectUrl('')}
@@ -315,7 +377,7 @@ export default function App() {
             onResumeJob={handleResumeJob}
             onCancelJob={handleCancelJob}
           />
-        )}
+        </div>
 
         {activeTab === 'library' && (
           <LibraryTab
