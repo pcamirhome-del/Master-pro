@@ -2,10 +2,17 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
+  YOUTUBE_ANDROID_UA,
+  YOUTUBE_IOS_UA,
+} from './_lib/extractors.ts';
+import {
   safeFetch,
   sanitizeHeaderFilename,
   validatePublicHttpUrl,
 } from './_lib/urlGuard.ts';
+
+const DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export default async function handler(
   req: VercelRequest,
@@ -35,11 +42,21 @@ export default async function handler(
       ? req.query.filename[0]
       : req.query.filename || 'mediasafe'
   );
+  const uaHint = String(
+    Array.isArray(req.query.ua) ? req.query.ua[0] : req.query.ua || ''
+  ).toLowerCase();
+
   const safeName = sanitizeHeaderFilename(title, ext);
 
+  const selectedUa =
+    uaHint === 'ios' || validUrl.searchParams.get('c') === 'IOS'
+      ? YOUTUBE_IOS_UA
+      : uaHint === 'android' || validUrl.searchParams.get('c') === 'ANDROID'
+      ? YOUTUBE_ANDROID_UA
+      : DESKTOP_UA;
+
   const upstreamHeaders: Record<string, string> = {
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'User-Agent': selectedUa,
   };
 
   if (req.headers.range) {
@@ -47,7 +64,7 @@ export default async function handler(
   }
 
   const controller = new AbortController();
-  const connectTimer = setTimeout(() => controller.abort(), 12000);
+  const connectTimer = setTimeout(() => controller.abort(), 15000);
   res.on('close', () => {
     clearTimeout(connectTimer);
     if (!res.writableEnded) {

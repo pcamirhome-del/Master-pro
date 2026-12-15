@@ -29,10 +29,25 @@ import type {
   InspectedMedia,
   LibraryItem,
   MediaFormat,
-  ProxyDownloadMessage,
+  ScannedMediaAsset,
   TabId,
   TrimOptions,
 } from './types/media';
+
+function extractSharedUrlFromLocation(): string {
+  const params = new URLSearchParams(window.location.search);
+  const candidates = [
+    params.get('url'),
+    params.get('text'),
+    params.get('title'),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const match = candidate.match(/https?:\/\/[^\s]+/i);
+    if (match) return match[0];
+  }
+  return '';
+}
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -53,13 +68,23 @@ export default function App() {
   }, [toastMessage]);
 
   useEffect(() => {
+    const sharedUrl = extractSharedUrlFromLocation();
+    if (sharedUrl) {
+      setExternalInspectUrl(sharedUrl);
+      setActiveTab('download');
+      setPreference('activeTab', 'download').catch(() => {});
+      window.history.replaceState({}, '', window.location.pathname || '/');
+    }
+
     (async () => {
       const [savedTab, savedJobs, savedLibrary] = await Promise.all([
         getPreference<TabId>('activeTab', 'home'),
         getAllJobs(),
         getAllLibraryItems(),
       ]);
-      setActiveTab(savedTab);
+      if (!sharedUrl) {
+        setActiveTab(savedTab);
+      }
       setJobs(
         savedJobs.map((j) =>
           j.status === 'downloading' || j.status === 'processing'
@@ -119,6 +144,7 @@ export default function App() {
       directUrl: format.directUrl,
       ext: format.ext || (format.mode === 'audio' ? 'mp3' : 'mp4'),
       bitrate: format.bitrate ? String(format.bitrate) : '192',
+      clientHint: format.clientHint,
       title: media.title,
       qualityLabel: format.label,
       mode: format.mode,
@@ -137,21 +163,23 @@ export default function App() {
     showToast(`بدأ تحميل "${media.title}" (${format.label})`);
   };
 
-  const handleProxyDownload = useCallback(
-    (payload: ProxyDownloadMessage['payload']) => {
+  const handleDirectAssetDownload = useCallback(
+    (asset: ScannedMediaAsset, pageUrl: string) => {
+      const mode = asset.kind === 'image' ? 'image' : 'video';
       const job: DownloadJob = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        url: payload.url,
-        directUrl: payload.directUrl,
-        ext: payload.ext || (payload.mode === 'audio' ? 'mp3' : 'mp4'),
-        bitrate: payload.bitrate || '192',
-        title: payload.title,
-        qualityLabel: payload.qualityLabel,
-        mode: payload.mode,
-        mediaType: payload.mediaType,
-        thumbnail: payload.thumbnail,
-        duration: payload.duration || 0,
-        totalBytes: payload.filesize,
+        url: pageUrl,
+        directUrl: asset.url,
+        ext: asset.ext || (mode === 'image' ? 'jpg' : 'mp4'),
+        bitrate: '192',
+        clientHint: 'default',
+        title: asset.title,
+        qualityLabel: 'الجودة الأصلية الأعلى',
+        mode,
+        mediaType: mode,
+        thumbnail: mode === 'image' ? asset.url : null,
+        duration: 0,
+        totalBytes: asset.filesize,
         downloadedBytes: 0,
         speedBps: 0,
         status: 'downloading',
@@ -160,7 +188,8 @@ export default function App() {
         createdAt: Date.now(),
       };
       launchDownloadJob(job);
-      showToast(`بدأ التحميل في الخلفية: ${payload.title}`);
+      handleTabChange('download');
+      showToast(`بدأ تحميل "${asset.title}"`);
     },
     [launchDownloadJob, showToast]
   );
@@ -267,7 +296,7 @@ export default function App() {
 
         {activeTab === 'home' && (
           <HomeBrowserTab
-            onProxyDownload={handleProxyDownload}
+            onDirectAssetDownload={handleDirectAssetDownload}
             onOpenDirectUrl={(url) => {
               setExternalInspectUrl(url);
               handleTabChange('download');

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import extractHandler from './api/extract.ts';
 import downloadHandler from './api/download.ts';
-import browseHandler from './api/browse.ts';
+import scanHandler from './api/scan.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
@@ -41,7 +41,7 @@ async function startServer() {
 
   app.all('/api/extract', adapt(extractHandler));
   app.all('/api/download', adapt(downloadHandler));
-  app.all('/api/browse', adapt(browseHandler));
+  app.all('/api/scan', adapt(scanHandler));
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

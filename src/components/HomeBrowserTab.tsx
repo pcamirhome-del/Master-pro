@@ -1,15 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
-  ArrowLeft,
-  ArrowRight,
-  Globe,
-  LayoutGrid,
-  RotateCw,
+  AlertCircle,
+  ClipboardPaste,
+  Download,
   ExternalLink,
+  Film,
+  Globe,
+  Image as ImageIcon,
+  Loader2,
+  Search,
+  Sparkles,
 } from 'lucide-react';
-import { buildBrowseUrl } from '../services/extractorApi';
-import { isValidHttpUrl } from '../utils/formatters';
-import type { ProxyDownloadMessage } from '../types/media';
+import { scanWebpageUrl } from '../services/extractorApi';
+import { formatBytes, isValidHttpUrl } from '../utils/formatters';
+import type { ScannedMediaAsset, WebpageScanResult } from '../types/media';
 import {
   FacebookIcon,
   InstagramIcon,
@@ -31,7 +35,7 @@ const PLATFORMS: PlatformItem[] = [
   {
     id: 'youtube',
     nameAr: 'يوتيوب',
-    subtitle: 'YouTube',
+    subtitle: 'm.youtube.com',
     url: 'https://m.youtube.com',
     accentClass: 'text-rose-400',
     icon: <YouTubeIcon className="w-7 h-7" />,
@@ -39,15 +43,15 @@ const PLATFORMS: PlatformItem[] = [
   {
     id: 'facebook',
     nameAr: 'فيسبوك',
-    subtitle: 'Facebook',
-    url: 'https://m.facebook.com',
+    subtitle: 'mbasic.facebook.com',
+    url: 'https://mbasic.facebook.com',
     accentClass: 'text-blue-400',
     icon: <FacebookIcon className="w-7 h-7" />,
   },
   {
     id: 'tiktok',
     nameAr: 'تيك توك',
-    subtitle: 'TikTok',
+    subtitle: 'tiktok.com',
     url: 'https://www.tiktok.com',
     accentClass: 'text-cyan-300',
     icon: <TikTokIcon className="w-7 h-7" />,
@@ -55,7 +59,7 @@ const PLATFORMS: PlatformItem[] = [
   {
     id: 'instagram',
     nameAr: 'إنستجرام',
-    subtitle: 'Instagram',
+    subtitle: 'instagram.com',
     url: 'https://www.instagram.com',
     accentClass: 'text-pink-400',
     icon: <InstagramIcon className="w-7 h-7" />,
@@ -63,268 +67,360 @@ const PLATFORMS: PlatformItem[] = [
   {
     id: 'twitter',
     nameAr: 'تويتر / X',
-    subtitle: 'X Platform',
-    url: 'https://x.com',
+    subtitle: 'mobile.x.com',
+    url: 'https://mobile.x.com',
     accentClass: 'text-slate-100',
     icon: <XTwitterIcon className="w-7 h-7" />,
   },
 ];
 
 interface HomeBrowserTabProps {
-  onProxyDownload: (payload: ProxyDownloadMessage['payload']) => void;
   onOpenDirectUrl: (url: string) => void;
+  onDirectAssetDownload: (asset: ScannedMediaAsset, pageUrl: string) => void;
+}
+
+function extractFirstUrl(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/https?:\/\/[^\s]+/i);
+  return match ? match[0] : trimmed;
 }
 
 export const HomeBrowserTab: React.FC<HomeBrowserTabProps> = ({
-  onProxyDownload,
   onOpenDirectUrl,
+  onDirectAssetDownload,
 }) => {
-  const [browserOpen, setBrowserOpen] = useState(false);
-  const [history, setHistory] = useState<string[]>([]);
-  const [historyIdx, setHistoryIdx] = useState(-1);
-  const [addressInput, setAddressInput] = useState('');
-  const [customSiteInput, setCustomSiteInput] = useState('');
-  const [customSiteError, setCustomSiteError] = useState('');
-  const [reloadNonce, setReloadNonce] = useState(0);
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [quickInputOpen, setQuickInputOpen] = useState(false);
+  const [quickUrl, setQuickUrl] = useState('');
+  const [quickHint, setQuickHint] = useState<string | null>(null);
+  const quickInputRef = useRef<HTMLInputElement | null>(null);
 
-  const currentUrl = historyIdx >= 0 ? history[historyIdx] : '';
+  const [scanInput, setScanInput] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<WebpageScanResult | null>(null);
 
-  const navigateTo = (rawUrl: string) => {
-    const trimmed = rawUrl.trim();
-    const normalized = /^https?:\/\//i.test(trimmed)
-      ? trimmed
-      : `https://${trimmed}`;
+  // Floating Quick-Fetch Bar: direct user-gesture clipboard read for iOS Safari / Chrome
+  const handleQuickClipboardFetch = () => {
+    setQuickHint(null);
+
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+      setQuickInputOpen(true);
+      setQuickHint('اضغط مطولاً داخل الخانة واختر لصق');
+      window.setTimeout(() => quickInputRef.current?.focus(), 50);
+      return;
+    }
+
+    navigator.clipboard
+      .readText()
+      .then((text) => {
+        const cleaned = extractFirstUrl(text || '');
+        if (cleaned && isValidHttpUrl(cleaned)) {
+          onOpenDirectUrl(cleaned);
+          return;
+        }
+        setQuickInputOpen(true);
+        setQuickHint(
+          cleaned
+            ? 'النص المنسوخ لا يبدأ بـ http:// أو https:// — الصق الرابط هنا:'
+            : 'اضغط مطولاً داخل الخانة واختر لصق'
+        );
+        window.setTimeout(() => quickInputRef.current?.focus(), 50);
+      })
+      .catch(() => {
+        setQuickInputOpen(true);
+        setQuickHint('اضغط مطولاً داخل الخانة واختر لصق');
+        window.setTimeout(() => quickInputRef.current?.focus(), 50);
+      });
+  };
+
+  const handleQuickInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = extractFirstUrl(e.clipboardData?.getData('text') || '');
+    if (pasted && isValidHttpUrl(pasted)) {
+      e.preventDefault();
+      onOpenDirectUrl(pasted);
+    }
+  };
+
+  const handleQuickSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = extractFirstUrl(quickUrl);
+    if (!isValidHttpUrl(cleaned)) {
+      setQuickHint('يرجى لصق رابط صحيح يبدأ بـ http:// أو https://');
+      return;
+    }
+    onOpenDirectUrl(cleaned);
+  };
+
+  const handleScanSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setScanError(null);
+
+    const raw = scanInput.trim();
+    if (!raw) {
+      setScanError('أدخل رابط الصفحة الخارجية لفحص ملفات الفيديو والصور فيها.');
+      return;
+    }
+
+    const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
     if (!isValidHttpUrl(normalized)) {
-      setCustomSiteError('الرجاء إدخال رابط موقع صحيح مثل https://example.com');
+      setScanError('الرابط غير صالح. مثال: https://example.com/article');
       return;
     }
-    setCustomSiteError('');
-    setHistory((prev) => {
-      const next = prev.slice(0, historyIdx + 1);
-      next.push(normalized);
-      setHistoryIdx(next.length - 1);
-      return next;
-    });
-    setAddressInput(normalized);
-    setBrowserOpen(true);
-  };
 
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (!event.data || typeof event.data !== 'object') return;
-      if (
-        event.data.type === 'MEDIASAFE_NAVIGATE' &&
-        typeof event.data.url === 'string'
-      ) {
-        setAddressInput(event.data.url);
+    setScanning(true);
+    setScanResult(null);
+    try {
+      const result = await scanWebpageUrl(normalized);
+      setScanResult(result);
+      if (!result.items || result.items.length === 0) {
+        setScanError(
+          'تم فتح الصفحة بنجاح ولكن لم يتم العثور على عناصر فيديو أو صور مباشرة قابلة للتحميل.'
+        );
       }
-      if (event.data.type === 'MEDIASAFE_START_DOWNLOAD' && event.data.payload) {
-        onProxyDownload(event.data.payload);
-      }
-    };
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, [onProxyDownload]);
-
-  const handleBack = () => {
-    if (historyIdx > 0) {
-      const nextIdx = historyIdx - 1;
-      setHistoryIdx(nextIdx);
-      setAddressInput(history[nextIdx]);
+    } catch (err) {
+      setScanError(
+        err instanceof Error ? err.message : 'تعذر فحص وسائط هذا الموقع.'
+      );
+    } finally {
+      setScanning(false);
     }
   };
-
-  const handleForward = () => {
-    if (historyIdx < history.length - 1) {
-      const nextIdx = historyIdx + 1;
-      setHistoryIdx(nextIdx);
-      setAddressInput(history[nextIdx]);
-    }
-  };
-
-  const handleReload = () => {
-    setReloadNonce((n) => n + 1);
-  };
-
-  const handleAddressSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!addressInput.trim()) return;
-    navigateTo(addressInput);
-  };
-
-  const handleCustomSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!customSiteInput.trim()) {
-      setCustomSiteError('أدخل عنوان الموقع الذي تريد تصفحه أولاً.');
-      return;
-    }
-    navigateTo(customSiteInput);
-  };
-
-  if (browserOpen) {
-    return (
-      <div className="space-y-3">
-        <div className="fluent-glass rounded-2xl p-3 space-y-2.5">
-          {/* Max 4 buttons per row */}
-          <div className="grid grid-cols-4 gap-1.5">
-            <button
-              type="button"
-              onClick={handleBack}
-              disabled={historyIdx <= 0}
-              className="min-h-[44px] flex items-center justify-center gap-1 rounded-xl bg-slate-900/70 border border-sky-400/20 px-2 text-[11px] sm:text-xs font-medium text-slate-200 hover:border-sky-400/50 disabled:opacity-40 cursor-pointer break-words leading-tight"
-            >
-              <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-              <span>رجوع</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleForward}
-              disabled={historyIdx >= history.length - 1}
-              className="min-h-[44px] flex items-center justify-center gap-1 rounded-xl bg-slate-900/70 border border-sky-400/20 px-2 text-[11px] sm:text-xs font-medium text-slate-200 hover:border-sky-400/50 disabled:opacity-40 cursor-pointer break-words leading-tight"
-            >
-              <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-              <span>تقدم</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleReload}
-              className="min-h-[44px] flex items-center justify-center gap-1 rounded-xl bg-slate-900/70 border border-sky-400/20 px-2 text-[11px] sm:text-xs font-medium text-slate-200 hover:border-sky-400/50 cursor-pointer break-words leading-tight"
-            >
-              <RotateCw className="w-3.5 h-3.5 shrink-0" />
-              <span>تحديث</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setBrowserOpen(false)}
-              className="min-h-[44px] flex items-center justify-center gap-1 rounded-xl bg-sky-500/15 border border-sky-400/40 px-2 text-[11px] sm:text-xs font-semibold text-sky-300 hover:bg-sky-500/25 cursor-pointer break-words leading-tight"
-            >
-              <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-              <span>رجوع للمنصات</span>
-            </button>
-          </div>
-
-          <form onSubmit={handleAddressSubmit} className="flex items-center gap-2">
-            <input
-              type="url"
-              dir="ltr"
-              value={addressInput}
-              onChange={(e) => setAddressInput(e.target.value)}
-              placeholder="https://..."
-              className="flex-1 min-w-0 min-h-[44px] rounded-xl bg-[#040916]/80 border border-sky-400/25 px-3 text-[16px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 font-mono-tech"
-            />
-            <button
-              type="submit"
-              className="min-h-[44px] px-4 rounded-xl bg-sky-500 text-slate-950 text-xs font-bold hover:bg-sky-400 transition-colors shrink-0 cursor-pointer"
-            >
-              انتقال
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenDirectUrl(addressInput || currentUrl)}
-              className="min-h-[44px] px-3 rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/25 transition-colors shrink-0 cursor-pointer"
-            >
-              فحص مباشر
-            </button>
-          </form>
-        </div>
-
-        <div className="fluent-glass rounded-2xl overflow-hidden border-sky-400/25">
-          <div className="px-3 py-2 border-b border-sky-400/15 flex items-center justify-between gap-2 text-xs text-slate-300">
-            <span className="truncate">
-              متصفح التطبيق المدمج · يظهر زر (تحميل ⬇️) بجانب الفيديوهات والصور
-            </span>
-          </div>
-          <iframe
-            key={`${currentUrl}-${reloadNonce}`}
-            ref={iframeRef}
-            title="متصفح المنصات المدمج"
-            src={buildBrowseUrl(currentUrl)}
-            sandbox="allow-forms allow-scripts allow-same-origin allow-popups"
-            className="w-full h-[64vh] min-h-[420px] bg-slate-950 border-0"
-          />
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="space-y-5">
+      {/* Floating Quick-Fetch Bar */}
+      <section className="sticky top-2 z-30 fluent-glass rounded-2xl p-3.5 sm:p-4 border-sky-400/35 shadow-[0_12px_32px_rgba(2,8,23,0.65)] space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-sky-500/20 border border-sky-400/35 flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4 text-sky-300" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-bold text-white truncate">
+                الالتقاط السريع من الحافظة
+              </h2>
+              <p className="text-[11px] sm:text-xs text-slate-300 truncate">
+                انسخ رابط أي فيديو أو استخدم زر المشاركة (Share) من الآيفون للجلب الفوري.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleQuickClipboardFetch}
+            className="min-h-[44px] px-4 rounded-xl bg-sky-500 text-slate-950 text-xs sm:text-sm font-bold hover:bg-sky-400 active:scale-[0.98] transition-all inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+          >
+            <ClipboardPaste className="w-4 h-4 shrink-0" />
+            <span>جلب الرابط المنسوخ فوراً</span>
+          </button>
+        </div>
+
+        {quickInputOpen && (
+          <form onSubmit={handleQuickSubmit} className="space-y-2 pt-1">
+            {quickHint && (
+              <p className="text-xs text-sky-200">{quickHint}</p>
+            )}
+            <div className="flex items-center gap-2">
+              <input
+                ref={quickInputRef}
+                type="text"
+                inputMode="url"
+                dir="ltr"
+                value={quickUrl}
+                onChange={(e) => setQuickUrl(e.target.value)}
+                onPaste={handleQuickInputPaste}
+                placeholder="https://..."
+                className="flex-1 min-w-0 min-h-[44px] rounded-xl bg-[#040916]/90 border border-sky-400/35 px-3 text-[16px] text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 font-mono-tech"
+              />
+              <button
+                type="submit"
+                className="min-h-[44px] px-4 rounded-xl bg-emerald-500 text-slate-950 text-xs sm:text-sm font-bold hover:bg-emerald-400 shrink-0 cursor-pointer"
+              >
+                جلب
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+
+      {/* Fast Platform Launch Cards */}
       <section className="space-y-3">
         <div>
-          <h2 className="text-lg sm:text-xl font-bold text-white">
-            بوابة المنصات والتصفح المدمج
-          </h2>
-          <p className="mt-1 text-xs sm:text-sm text-slate-300 leading-relaxed">
-            افتح أي منصة مباشرة من متصفح الآيفون بدون إعدادات إضافية، مع زر
-            تحميل عائم يلتقط الجودات الحقيقية بجانب كل فيديو وصورة.
+          <h3 className="text-base sm:text-lg font-bold text-white">
+            بوابة المنصات السريعة
+          </h3>
+          <p className="mt-0.5 text-xs sm:text-sm text-slate-300 leading-relaxed">
+            افتح المنصة مباشرة بأقصى سرعة في تبويب جديد بحسابك الشخصي، ثم انسخ
+            رابط الفيديو أو شاركه مباشرة مع التطبيق.
           </p>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           {PLATFORMS.map((platform) => (
-            <button
+            <a
               key={platform.id}
-              type="button"
-              onClick={() => navigateTo(platform.url)}
-              className="fluent-glass fluent-glass-interactive min-h-[112px] rounded-2xl p-4 flex flex-col items-start justify-between text-right cursor-pointer active:scale-[0.98]"
+              href={platform.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="fluent-glass fluent-glass-interactive min-h-[112px] rounded-2xl p-4 flex flex-col items-start justify-between text-right active:scale-[0.98]"
             >
-              <div className={`${platform.accentClass}`}>{platform.icon}</div>
+              <div className="w-full flex items-center justify-between gap-2">
+                <span className={platform.accentClass}>{platform.icon}</span>
+                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+              </div>
               <div className="w-full pt-3">
                 <div className="text-sm sm:text-base font-bold text-white">
                   {platform.nameAr}
                 </div>
-                <div className="text-[11px] text-slate-400 font-mono-tech">
+                <div className="text-[11px] text-slate-400 font-mono-tech truncate">
                   {platform.subtitle}
                 </div>
               </div>
-            </button>
+            </a>
           ))}
         </div>
       </section>
 
-      <section className="fluent-glass fluent-glass-interactive rounded-2xl p-4 sm:p-5 space-y-3">
+      {/* Fast External Webpage Media Scanner */}
+      <section className="fluent-glass fluent-glass-interactive rounded-2xl p-4 sm:p-5 space-y-3.5">
         <div className="flex items-center gap-3">
           <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
             <Globe className="w-6 h-6 text-sky-400" />
           </div>
           <div className="min-w-0">
             <h3 className="text-base font-bold text-white">
-              متصفح لأي موقع خارجي
+              فاحص وسائط المواقع الخارجية
             </h3>
             <p className="text-xs text-slate-300">
-              افتح أي صفحة ويب لاكتشاف الفيديوهات والصور القابلة للتحميل فوراً.
+              أدخل رابط أي صفحة ويب خفيفة لاستخراج الفيديوهات والصور القابلة
+              للتحميل مباشرة بدون فتح متصفح بطيء.
             </p>
           </div>
         </div>
 
         <form
-          onSubmit={handleCustomSubmit}
+          onSubmit={handleScanSubmit}
           className="flex flex-col sm:flex-row gap-2"
         >
           <input
             type="text"
+            inputMode="url"
             dir="ltr"
-            value={customSiteInput}
-            onChange={(e) => setCustomSiteInput(e.target.value)}
-            placeholder="https://example.com/video-page"
-            className="flex-1 min-w-0 min-h-[44px] rounded-xl bg-[#040916]/80 border border-sky-400/25 px-3.5 text-[16px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 font-mono-tech"
+            value={scanInput}
+            onChange={(e) => setScanInput(e.target.value)}
+            placeholder="https://example.com/page"
+            className="flex-1 min-w-0 min-h-[44px] rounded-xl bg-[#040916]/85 border border-sky-400/25 px-3.5 text-[16px] text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 font-mono-tech"
           />
           <button
             type="submit"
-            className="min-h-[44px] px-5 rounded-xl bg-sky-500 text-slate-950 text-sm font-bold hover:bg-sky-400 active:scale-[0.98] transition-all inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+            disabled={scanning}
+            className="min-h-[44px] px-5 rounded-xl bg-sky-500 text-slate-950 text-xs sm:text-sm font-bold hover:bg-sky-400 active:scale-[0.98] transition-all inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
           >
-            <ExternalLink className="w-4 h-4 shrink-0" />
-            <span>فتح في المتصفح</span>
+            {scanning ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>جاري الفحص...</span>
+              </>
+            ) : (
+              <>
+                <Search className="w-4 h-4 shrink-0" />
+                <span>فحص وسائط الموقع</span>
+              </>
+            )}
           </button>
         </form>
 
-        {customSiteError && (
-          <p className="text-xs text-rose-300">{customSiteError}</p>
+        {scanning && (
+          <div
+            role="status"
+            className="flex items-center gap-2.5 rounded-xl border border-sky-400/30 bg-sky-950/35 p-3 text-xs sm:text-sm text-sky-200"
+          >
+            <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" />
+            <span>جاري فحص الصفحة واكتشاف الفيديوهات والصور...</span>
+          </div>
+        )}
+
+        {scanError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-xl border border-rose-500/45 bg-rose-950/45 p-3 text-xs sm:text-sm text-rose-100"
+          >
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{scanError}</span>
+          </div>
+        )}
+
+        {scanResult && scanResult.items.length > 0 && (
+          <div className="space-y-3 pt-1">
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-300 border-t border-sky-400/15 pt-3">
+              <span className="font-bold text-white truncate">
+                {scanResult.title}
+              </span>
+              <span className="font-mono-tech text-sky-300 shrink-0">
+                {scanResult.items.length} ملف مكتشف
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {scanResult.items.map((item) => (
+                <div
+                  key={item.id}
+                  className="rounded-xl border border-sky-400/20 bg-[#040916]/65 p-3 flex flex-col justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-16 h-12 rounded-lg bg-slate-900 border border-sky-400/15 overflow-hidden flex items-center justify-center shrink-0">
+                      {item.kind === 'image' ? (
+                        <img
+                          src={item.url}
+                          alt={item.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <Film className="w-5 h-5 text-sky-400" />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-xs sm:text-sm font-bold text-white truncate">
+                        {item.kind === 'video' ? (
+                          <Film className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        ) : (
+                          <ImageIcon className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        )}
+                        <span className="truncate">{item.title}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono-tech truncate">
+                        {item.ext.toUpperCase()}
+                        {item.filesize ? ` · ${formatBytes(item.filesize)}` : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDirectAssetDownload(item, scanResult.pageUrl)
+                      }
+                      className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl bg-sky-500 text-slate-950 text-xs font-bold hover:bg-sky-400 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>تحميل ⬇️</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenDirectUrl(item.url)}
+                      className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-sky-400/30 bg-sky-500/10 text-sky-200 text-xs font-semibold hover:bg-sky-500/20 cursor-pointer"
+                    >
+                      <Search className="w-4 h-4 shrink-0" />
+                      <span>فحص الجودات</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         )}
       </section>
     </div>

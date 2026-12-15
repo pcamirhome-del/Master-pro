@@ -2,6 +2,8 @@ export type TabId = 'home' | 'download' | 'library';
 
 export type MediaMode = 'video' | 'audio' | 'image';
 
+export type ClientUaHint = 'ios' | 'android' | 'default';
+
 export interface MediaFormat {
   id: string;
   label: string;
@@ -18,6 +20,7 @@ export interface MediaFormat {
   isOriginalBest: boolean;
   directUrl: string;
   bitrate?: number;
+  clientHint?: ClientUaHint;
   mode: MediaMode;
 }
 
@@ -31,6 +34,9 @@ export interface InspectedMedia {
   extractor: string;
   mediaType: MediaMode;
   formats: MediaFormat[];
+  embedUrl?: string | null;
+  metadataOnly?: boolean;
+  notice?: string | null;
 }
 
 export interface TrimOptions {
@@ -52,6 +58,7 @@ export interface DownloadJob {
   directUrl: string;
   ext: string;
   bitrate?: string;
+  clientHint?: ClientUaHint;
   title: string;
   qualityLabel: string;
   mode: MediaMode;
@@ -89,19 +96,18 @@ export interface LibraryItem {
   createdAt: number;
 }
 
-export interface ProxyDownloadMessage {
-  type: 'MEDIASAFE_START_DOWNLOAD';
-  payload: {
-    url: string;
-    directUrl: string;
-    ext?: string;
-    bitrate?: string;
-    title: string;
-    qualityLabel: string;
-    mode: MediaMode;
-    mediaType: MediaMode;
-    thumbnail: string | null;
-    duration: number;
-    filesize: number | null;
-  };
+export interface ScannedMediaAsset {
+  id: string;
+  kind: 'video' | 'image';
+  title: string;
+  url: string;
+  ext: string;
+  filesize: number | null;
 }
+
+export interface WebpageScanResult {
+  pageUrl: string;
+  title: string;
+  items: ScannedMediaAsset[];
+}
+

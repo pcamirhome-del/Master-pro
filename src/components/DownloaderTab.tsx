@@ -13,7 +13,9 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Image as ImageIcon,
+  Info,
 } from 'lucide-react';
 import { extractMediaUrl } from '../services/extractorApi';
 import {
@@ -60,6 +62,9 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
   const [selectedFormatId, setSelectedFormatId] = useState<string>('');
   const [thumbFailed, setThumbFailed] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const lastInspectedUrlRef = useRef<string>('');
+  const requestSeqRef = useRef(0);
 
   // Precision segment trimmer state
   const [trimExpanded, setTrimExpanded] = useState(false);
@@ -67,13 +72,29 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(0);
 
+  const normalizePastedOrTypedUrl = (raw: string): string => {
+    const trimmed = raw.trim();
+    const urlMatch = trimmed.match(/https?:\/\/[^\s]+/i);
+    return urlMatch ? urlMatch[0] : trimmed;
+  };
+
+  const cancelDebounce = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  };
+
   const runInspect = async (targetUrl: string) => {
-    const trimmed = targetUrl.trim();
-    if (!isValidHttpUrl(trimmed)) {
+    cancelDebounce();
+    const cleaned = normalizePastedOrTypedUrl(targetUrl);
+    if (!isValidHttpUrl(cleaned)) {
       setInspectError('يرجى إدخال رابط صحيح يبدأ بـ http:// أو https://');
       return;
     }
 
+    const seq = ++requestSeqRef.current;
+    lastInspectedUrlRef.current = cleaned;
     setInspecting(true);
     setInspectError(null);
     setClipboardHint(null);
@@ -81,7 +102,20 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     setThumbFailed(false);
 
     try {
-      const data = await extractMediaUrl(trimmed);
+      const data = await extractMediaUrl(cleaned);
+      if (seq !== requestSeqRef.current) return;
+
+      if (
+        (!data.formats || data.formats.length === 0) &&
+        !data.metadataOnly &&
+        !data.embedUrl
+      ) {
+        setInspectError(
+          'لم يعثر الخادم على أي جودات فيديو أو صوت قابلة للتحميل من هذا الرابط.'
+        );
+        return;
+      }
+
       setInspected(data);
       const firstFormat = data.formats[0];
       setSelectedFormatId(firstFormat ? firstFormat.id : '');
@@ -91,23 +125,41 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
       setEndSec(dur);
       setTrimEnabled(false);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       setInspectError(
         err instanceof Error ? err.message : 'تعذر استخراج بيانات الرابط.'
       );
     } finally {
-      setInspecting(false);
+      if (seq === requestSeqRef.current) {
+        setInspecting(false);
+      }
     }
   };
 
   useEffect(() => {
     if (externalUrl) {
-      setUrlInput(externalUrl);
-      runInspect(externalUrl);
+      const cleaned = normalizePastedOrTypedUrl(externalUrl);
+      setUrlInput(cleaned);
+      void runInspect(cleaned);
       onClearExternalUrl();
     }
   }, [externalUrl, onClearExternalUrl]);
 
-  // Direct onClick handler calling navigator.clipboard.readText() immediately for iOS Safari / Chrome gesture compliance
+  // Trigger 3: Debounced auto-extract (600ms) when user types or edits a valid http/https URL
+  useEffect(() => {
+    cancelDebounce();
+    const cleaned = normalizePastedOrTypedUrl(urlInput);
+    if (!isValidHttpUrl(cleaned)) return;
+    if (cleaned === lastInspectedUrlRef.current) return;
+
+    debounceTimerRef.current = window.setTimeout(() => {
+      void runInspect(cleaned);
+    }, 600);
+
+    return () => cancelDebounce();
+  }, [urlInput]);
+
+  // Trigger 1: Direct onClick handler calling navigator.clipboard.readText() immediately for iOS gesture compliance
   const handlePasteClick = () => {
     setInspectError(null);
     setClipboardHint(null);
@@ -121,19 +173,37 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     navigator.clipboard
       .readText()
       .then((text) => {
-        const cleaned = (text || '').trim();
+        const cleaned = normalizePastedOrTypedUrl(text || '');
         if (!cleaned) {
           inputRef.current?.focus();
           setClipboardHint('الحافظة فارغة — اضغط مطولاً داخل الخانة واختر لصق');
           return;
         }
         setUrlInput(cleaned);
-        void runInspect(cleaned);
+        if (isValidHttpUrl(cleaned)) {
+          void runInspect(cleaned);
+        } else {
+          setInspectError('النص المنسوخ لا يحتوي على رابط يبدأ بـ http:// أو https://');
+        }
       })
       .catch(() => {
         inputRef.current?.focus();
         setClipboardHint('اضغط مطولاً داخل الخانة واختر لصق');
       });
+  };
+
+  // Trigger 2: Immediate auto-extract on direct paste into the input (onPaste)
+  const handleInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pastedRaw = e.clipboardData?.getData('text') || '';
+    const cleaned = normalizePastedOrTypedUrl(pastedRaw);
+    if (!cleaned) return;
+
+    if (isValidHttpUrl(cleaned)) {
+      e.preventDefault();
+      cancelDebounce();
+      setUrlInput(cleaned);
+      void runInspect(cleaned);
+    }
   };
 
   const selectedFormat = inspected?.formats.find(
@@ -177,7 +247,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
           </h2>
           <p className="mt-0.5 text-xs text-slate-300">
             الصق رابط يوتيوب، فيسبوك، تيك توك، إنستجرام، X، أو أي رابط مباشر
-            لاستخراج الجودات الحقيقية فوراً.
+            لاستخراج الجودات الحقيقية تلقائياً.
           </p>
         </div>
 
@@ -190,10 +260,18 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
         >
           <input
             ref={inputRef}
-            type="url"
+            type="text"
+            inputMode="url"
             dir="ltr"
             value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
+            onChange={(e) => {
+              setUrlInput(e.target.value);
+              if (!e.target.value.trim()) {
+                lastInspectedUrlRef.current = '';
+                setInspectError(null);
+              }
+            }}
+            onPaste={handleInputPaste}
             placeholder="ضع رابط الفيديو هنا..."
             className="w-full min-h-[46px] rounded-xl bg-[#040916]/85 border border-sky-400/25 px-3.5 text-[16px] text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 font-mono-tech"
           />
@@ -202,8 +280,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
             <button
               type="button"
               onClick={handlePasteClick}
-              disabled={inspecting}
-              className="min-h-[44px] flex items-center justify-center gap-2 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-2 text-xs sm:text-sm font-semibold text-sky-200 hover:bg-sky-500/25 active:scale-[0.98] transition-all cursor-pointer disabled:opacity-50"
+              className="min-h-[44px] flex items-center justify-center gap-2 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-2 text-xs sm:text-sm font-semibold text-sky-200 hover:bg-sky-500/25 active:scale-[0.98] transition-all cursor-pointer"
             >
               <ClipboardPaste className="w-4 h-4 shrink-0" />
               <span>لصق</span>
@@ -217,17 +294,41 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
               {inspecting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                  <span>جاري الفحص...</span>
+                  <span>جاري الجلب...</span>
                 </>
               ) : (
                 <>
                   <Search className="w-4 h-4 shrink-0" />
-                  <span>فحص الرابط</span>
+                  <span>جلب الجودات</span>
                 </>
               )}
             </button>
           </div>
         </form>
+
+        {inspecting && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-sky-400/35 bg-sky-950/35 p-3.5 space-y-3"
+          >
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-sky-200">
+              <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" />
+              <span>جاري فحص الرابط واستخراج الجودات الحقيقية...</span>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-3 animate-pulse">
+              <div className="w-full sm:w-36 h-20 rounded-xl bg-sky-400/10 border border-sky-400/15 shrink-0" />
+              <div className="flex-1 space-y-2 py-1">
+                <div className="h-4 w-3/4 rounded bg-sky-400/15" />
+                <div className="h-3 w-1/2 rounded bg-sky-400/10" />
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div className="h-9 rounded-lg bg-sky-400/10" />
+                  <div className="h-9 rounded-lg bg-sky-400/10" />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {clipboardHint && (
           <div className="rounded-xl border border-sky-400/30 bg-sky-950/35 px-3 py-2.5 text-xs sm:text-sm text-sky-200">
@@ -236,15 +337,24 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
         )}
 
         {inspectError && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-400/35 bg-rose-950/35 p-3 text-xs sm:text-sm text-rose-200">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{inspectError}</span>
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-xl border border-rose-500/50 bg-rose-950/55 p-3.5 text-xs sm:text-sm font-medium text-rose-100 shadow-[0_0_0_1px_rgba(244,63,94,0.2)]"
+          >
+            <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-bold text-rose-300">تعذر استخراج الجودات</div>
+              <p className="leading-relaxed">{inspectError}</p>
+            </div>
           </div>
         )}
       </section>
 
-      {/* Real Quality Selector Card */}
-      {inspected && (
+      {/* Real Quality Selector & Official Metadata Preview Card */}
+      {inspected &&
+        (inspected.formats.length > 0 ||
+          inspected.metadataOnly ||
+          inspected.embedUrl) && (
         <section className="fluent-glass rounded-2xl p-4 sm:p-5 space-y-4">
           <div className="flex flex-col sm:flex-row gap-4">
             <div className="w-full sm:w-44 aspect-video rounded-xl overflow-hidden bg-slate-900 border border-sky-400/20 shrink-0 flex items-center justify-center">
@@ -285,12 +395,49 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
             </div>
           </div>
 
-          <div className="space-y-2">
-            <div className="text-xs font-semibold text-slate-300">
-              الجودات الحقيقية المتاحة ({inspected.formats.length})
+          {inspected.formats.length === 0 ? (
+            <div className="space-y-3">
+              {inspected.embedUrl && (
+                <div className="aspect-video w-full rounded-xl overflow-hidden border border-sky-400/25 bg-black">
+                  <iframe
+                    src={inspected.embedUrl}
+                    title={inspected.title}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    allowFullScreen
+                    className="w-full h-full border-0"
+                  />
+                </div>
+              )}
+
+              <div
+                role="status"
+                className="flex items-start gap-2.5 rounded-xl border border-amber-400/40 bg-amber-950/35 p-3.5 text-xs sm:text-sm text-amber-100"
+              >
+                <Info className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-2 flex-1">
+                  <p className="leading-relaxed">
+                    {inspected.notice ||
+                      'تم جلب البيانات الرسمية للفيديو بنجاح، بينما يقيّد يوتيوب سحب روابط البث المباشر (MP4) من خوادم السحابة.'}
+                  </p>
+                  <a
+                    href={inspected.webpage_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] px-4 rounded-xl border border-sky-400/35 bg-sky-500/15 text-sky-200 text-xs sm:text-sm font-semibold hover:bg-sky-500/25 inline-flex items-center justify-center gap-2"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>فتح الفيديو في يوتيوب</span>
+                  </a>
+                </div>
+              </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {inspected.formats.map((fmt) => {
+          ) : (
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-slate-300">
+                الجودات الحقيقية المتاحة ({inspected.formats.length})
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {inspected.formats.map((fmt) => {
                 const active = fmt.id === selectedFormatId;
                 return (
                   <button
@@ -335,11 +482,14 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
                   </button>
                 );
               })}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Precision Segment Trimming Panel */}
-          {selectedFormat?.mode !== 'image' && maxDuration > 1 && (
+          {inspected.formats.length > 0 &&
+            selectedFormat?.mode !== 'image' &&
+            maxDuration > 1 && (
             <div className="rounded-xl border border-sky-400/20 bg-[#040916]/55 overflow-hidden">
               <button
                 type="button"
@@ -476,19 +626,21 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={handleBeginDownload}
-            disabled={!selectedFormat || !trimValid}
-            className="w-full min-h-[48px] rounded-xl bg-sky-500 text-slate-950 text-sm font-bold hover:bg-sky-400 active:scale-[0.99] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-          >
-            <Download className="w-5 h-5 shrink-0" />
-            <span>
-              {trimEnabled && selectedFormat?.mode !== 'image'
-                ? 'بدء التحميل والقص على الجهاز'
-                : 'بدء التحميل الآن'}
-            </span>
-          </button>
+          {inspected.formats.length > 0 && (
+            <button
+              type="button"
+              onClick={handleBeginDownload}
+              disabled={!selectedFormat || !trimValid}
+              className="w-full min-h-[48px] rounded-xl bg-sky-500 text-slate-950 text-sm font-bold hover:bg-sky-400 active:scale-[0.99] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-5 h-5 shrink-0" />
+              <span>
+                {trimEnabled && selectedFormat?.mode !== 'image'
+                  ? 'بدء التحميل والقص على الجهاز'
+                  : 'بدء التحميل الآن'}
+              </span>
+            </button>
+          )}
         </section>
       )}
 
