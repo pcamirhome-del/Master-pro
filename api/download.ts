@@ -2,11 +2,14 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
+  MOBILE_UA,
   YOUTUBE_ANDROID_UA,
   YOUTUBE_IOS_UA,
 } from './_lib/extractors.ts';
 import {
+  isAllowedTikTokCdnHost,
   safeFetch,
+  sanitizeCookieHeader,
   sanitizeHeaderFilename,
   validatePublicHttpUrl,
 } from './_lib/urlGuard.ts';
@@ -45,19 +48,41 @@ export default async function handler(
   const uaHint = String(
     Array.isArray(req.query.ua) ? req.query.ua[0] : req.query.ua || ''
   ).toLowerCase();
+  const rawCk = String(
+    Array.isArray(req.query.ck) ? req.query.ck[0] : req.query.ck || ''
+  );
 
   const safeName = sanitizeHeaderFilename(title, ext);
+  const isTikTokTarget =
+    uaHint === 'tiktok' || isAllowedTikTokCdnHost(validUrl.hostname);
 
-  const selectedUa =
-    uaHint === 'ios' || validUrl.searchParams.get('c') === 'IOS'
-      ? YOUTUBE_IOS_UA
-      : uaHint === 'android' || validUrl.searchParams.get('c') === 'ANDROID'
-      ? YOUTUBE_ANDROID_UA
-      : DESKTOP_UA;
+  const selectedUa = isTikTokTarget
+    ? MOBILE_UA
+    : uaHint === 'ios' || validUrl.searchParams.get('c') === 'IOS'
+    ? YOUTUBE_IOS_UA
+    : uaHint === 'android' || validUrl.searchParams.get('c') === 'ANDROID'
+    ? YOUTUBE_ANDROID_UA
+    : DESKTOP_UA;
 
   const upstreamHeaders: Record<string, string> = {
     'User-Agent': selectedUa,
   };
+
+  if (isTikTokTarget) {
+    upstreamHeaders['Referer'] = 'https://www.tiktok.com/';
+    upstreamHeaders['Origin'] = 'https://www.tiktok.com';
+    if (rawCk && isAllowedTikTokCdnHost(validUrl.hostname)) {
+      try {
+        const decoded = Buffer.from(rawCk, 'base64url').toString('utf8');
+        const sanitized = sanitizeCookieHeader(decoded);
+        if (sanitized) {
+          upstreamHeaders['Cookie'] = sanitized;
+        }
+      } catch {
+        // ignore invalid cookie token
+      }
+    }
+  }
 
   if (req.headers.range) {
     upstreamHeaders['Range'] = String(req.headers.range);

@@ -80,6 +80,7 @@ export async function startOrResumeDownload(
     filename: currentJob.title,
     ext: currentJob.ext || (currentJob.mode === 'audio' ? 'mp3' : 'mp4'),
     clientHint: currentJob.clientHint,
+    cookieToken: currentJob.cookieToken,
   });
 
   try {

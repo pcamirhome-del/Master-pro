@@ -84,12 +84,80 @@ export async function validatePublicHttpUrl(raw: unknown): Promise<URL | null> {
   }
 }
 
+export interface SafeFetchOptions {
+  forwardCookiesOnRedirect?: boolean;
+}
+
+const TIKTOK_CDN_SUFFIXES = [
+  'tiktok.com',
+  'tiktokcdn.com',
+  'tiktokcdn-us.com',
+  'tiktokcdn-eu.com',
+  'tiktokcdn-in.com',
+  'tiktokv.com',
+  'tiktokv.us',
+  'tiktokw.us',
+  'byteoversea.com',
+  'ibytedtos.com',
+  'ibyteimg.com',
+  'muscdn.com',
+  'musical.ly',
+  'akamaized.net',
+];
+
+export function isAllowedTikTokCdnHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return TIKTOK_CDN_SUFFIXES.some((s) => h === s || h.endsWith(`.${s}`));
+}
+
+export function sanitizeCookieHeader(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\r\n\x00-\x1f\x7f]/g, '');
+  const pairs: string[] = [];
+  for (const part of cleaned.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1).trim();
+    if (/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) && value.length > 0) {
+      pairs.push(`${name}=${value}`);
+    }
+  }
+  return pairs.join('; ').slice(0, 4096);
+}
+
+function collectSetCookies(headers: Headers, jar: Map<string, string>): void {
+  const anyHeaders = headers as Headers & { getSetCookie?: () => string[] };
+  const list =
+    typeof anyHeaders.getSetCookie === 'function'
+      ? anyHeaders.getSetCookie()
+      : headers.get('set-cookie')
+      ? [headers.get('set-cookie') as string]
+      : [];
+
+  for (const rawEntry of list) {
+    const firstPart = rawEntry.split(';')[0]?.trim();
+    if (!firstPart) continue;
+    const eq = firstPart.indexOf('=');
+    if (eq <= 0) continue;
+    const name = firstPart.slice(0, eq).trim();
+    const value = firstPart.slice(eq + 1).trim();
+    if (/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) && value) {
+      jar.set(name, value);
+    }
+  }
+}
+
 export async function safeFetch(
   initialUrl: string,
   init: RequestInit = {},
-  maxRedirects = 5
-): Promise<{ response: Response; finalUrl: string }> {
+  maxRedirects = 6,
+  options: SafeFetchOptions = {}
+): Promise<{ response: Response; finalUrl: string; cookies: string }> {
   let currentUrl = initialUrl;
+  const cookieJar = new Map<string, string>();
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const valid = await validatePublicHttpUrl(currentUrl);
@@ -97,22 +165,41 @@ export async function safeFetch(
       throw new Error('الرابط غير مسموح به أو يشير إلى عنوان داخلي غير صالح.');
     }
 
+    const reqHeaders = new Headers(init.headers || {});
+    if (options.forwardCookiesOnRedirect && cookieJar.size > 0) {
+      const serialized = Array.from(cookieJar.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join('; ');
+      if (serialized) {
+        reqHeaders.set('Cookie', serialized);
+      }
+    }
+
     const res = await fetch(valid.toString(), {
       ...init,
+      headers: reqHeaders,
       redirect: 'manual',
     });
+
+    collectSetCookies(res.headers, cookieJar);
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location');
       if (!location) {
-        return { response: res, finalUrl: valid.toString() };
+        const cookies = Array.from(cookieJar.entries())
+          .map(([k, v]) => `${k}=${v}`)
+          .join('; ');
+        return { response: res, finalUrl: valid.toString(), cookies };
       }
       await res.body?.cancel().catch(() => {});
       currentUrl = new URL(location, valid).toString();
       continue;
     }
 
-    return { response: res, finalUrl: valid.toString() };
+    const cookies = Array.from(cookieJar.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+    return { response: res, finalUrl: valid.toString(), cookies };
   }
 
   throw new Error('تجاوز الرابط عدد إعادة التوجيه المسموح به.');
@@ -127,3 +214,4 @@ export function sanitizeHeaderFilename(name: string, ext: string): string {
   const cleanExt = ext.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'mp4';
   return `${cleanName || 'mediasafe'}.${cleanExt}`;
 }
+

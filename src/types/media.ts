@@ -2,7 +2,7 @@ export type TabId = 'home' | 'download' | 'library';
 
 export type MediaMode = 'video' | 'audio' | 'image';
 
-export type ClientUaHint = 'ios' | 'android' | 'default';
+export type ClientUaHint = 'ios' | 'android' | 'tiktok' | 'default';
 
 export interface MediaFormat {
   id: string;
@@ -21,6 +21,7 @@ export interface MediaFormat {
   directUrl: string;
   bitrate?: number;
   clientHint?: ClientUaHint;
+  cookieToken?: string;
   mode: MediaMode;
 }
 
@@ -59,6 +60,7 @@ export interface DownloadJob {
   ext: string;
   bitrate?: string;
   clientHint?: ClientUaHint;
+  cookieToken?: string;
   title: string;
   qualityLabel: string;
   mode: MediaMode;

@@ -2,7 +2,7 @@ import * as cheerio from 'cheerio';
 import { safeFetch } from './urlGuard.ts';
 
 export type ExtractedMode = 'video' | 'audio' | 'image';
-export type ClientUaHint = 'ios' | 'android' | 'default';
+export type ClientUaHint = 'ios' | 'android' | 'tiktok' | 'default';
 
 export interface ExtractedFormat {
   id: string;
@@ -21,6 +21,7 @@ export interface ExtractedFormat {
   directUrl: string;
   bitrate?: number;
   clientHint?: ClientUaHint;
+  cookieToken?: string;
   mode: ExtractedMode;
 }
 
@@ -54,15 +55,18 @@ export interface WebpageScanResult {
   items: ScannedMediaAsset[];
 }
 
-const MOBILE_UA =
+export const MOBILE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-const DESKTOP_UA =
+export const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export const YOUTUBE_IOS_UA =
   'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)';
 export const YOUTUBE_ANDROID_UA =
   'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip';
+
+export const META_LOGIN_WALL_ERROR =
+  'إنستجرام أو فيسبوك طلب تسجيل الدخول من السيرفر السحابي لهذا الرابط. تأكد أن المقطع عام أو أعد المحاولة لاحقاً.';
 
 function buildNavigateHeaders(ua = MOBILE_UA): Record<string, string> {
   return {
@@ -96,14 +100,15 @@ function qualityTagForHeight(height: number | null): string {
 
 async function probeContentLength(
   url: string,
-  timeoutMs = 1100
+  timeoutMs = 1100,
+  extraHeaders: Record<string, string> = {}
 ): Promise<number | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const { response } = await safeFetch(url, {
       method: 'HEAD',
-      headers: { 'User-Agent': MOBILE_UA },
+      headers: { 'User-Agent': MOBILE_UA, ...extraHeaders },
       signal: controller.signal,
     });
     await response.body?.cancel().catch(() => {});
@@ -569,32 +574,67 @@ function extractInstagramShortcode(rawUrl: string): {
 }
 
 function unescapeEmbeddedUrl(raw: string): string {
-  return raw
-    .replace(/\\u002F/gi, '/')
-    .replace(/\\u0026/gi, '&')
-    .replace(/\\\//g, '/')
-    .replace(/&amp;/g, '&');
+  try {
+    return JSON.parse(`"${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)
+      .replace(/\\u002F/gi, '/')
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\\//g, '/')
+      .replace(/&amp;/g, '&');
+  } catch {
+    return raw
+      .replace(/\\u002F/gi, '/')
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\u0025/gi, '%')
+      .replace(/\\u003D/gi, '=')
+      .replace(/\\u003F/gi, '?')
+      .replace(/\\\//g, '/')
+      .replace(/&amp;/g, '&');
+  }
 }
 
-async function extractInstagram(rawUrl: string): Promise<ExtractedMediaResult | null> {
-  const parsed = extractInstagramShortcode(rawUrl);
-  if (!parsed) return null;
+function unescapeJsonStringLiteral(raw: string): string {
+  try {
+    return JSON.parse(`"${raw}"`);
+  } catch {
+    return unescapeEmbeddedUrl(raw);
+  }
+}
 
-  const embedUrls = [
-    `https://www.instagram.com/reel/${parsed.shortcode}/embed/captioned/`,
-    `https://www.instagram.com/${parsed.kind}/${parsed.shortcode}/embed/captioned/`,
-  ];
+async function extractInstagram(rawUrl: string): Promise<ExtractedMediaResult> {
+  const parsed = extractInstagramShortcode(rawUrl);
+  if (!parsed) {
+    throw new Error(META_LOGIN_WALL_ERROR);
+  }
+
+  const embedUrls = Array.from(
+    new Set([
+      `https://www.instagram.com/reel/${parsed.shortcode}/embed/captioned/`,
+      `https://www.instagram.com/p/${parsed.shortcode}/embed/captioned/`,
+      `https://www.instagram.com/${parsed.kind}/${parsed.shortcode}/embed/captioned/`,
+    ])
+  );
 
   for (const embedUrl of embedUrls) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
-      const { response } = await safeFetch(embedUrl, {
+      const { response, finalUrl } = await safeFetch(embedUrl, {
         headers: buildNavigateHeaders(MOBILE_UA),
         signal: controller.signal,
       });
       if (!response.ok) continue;
+      if (finalUrl.includes('/accounts/login')) continue;
+
       const html = await response.text();
+      if (
+        html.includes('accounts/login') &&
+        !html.includes('video_url') &&
+        !html.includes('<video') &&
+        !html.includes('EmbeddedMediaImage')
+      ) {
+        continue;
+      }
+
       const $ = cheerio.load(html);
 
       const videoMatches = [
@@ -605,13 +645,13 @@ async function extractInstagram(rawUrl: string): Promise<ExtractedMediaResult | 
         $('video source').first().attr('src') || $('video').first().attr('src');
 
       const rawVideoUrl =
-        (videoMatches[0] ? unescapeEmbeddedUrl(videoMatches[0][1]) : null) ||
+        (videoMatches[0] ? unescapeJsonStringLiteral(videoMatches[0][1]) : null) ||
         videoTagSrc ||
         null;
 
       const thumbMatch = /"display_url"\s*:\s*"([^"]+)"/.exec(html);
       const rawThumb =
-        (thumbMatch ? unescapeEmbeddedUrl(thumbMatch[1]) : null) ||
+        (thumbMatch ? unescapeJsonStringLiteral(thumbMatch[1]) : null) ||
         $('img.EmbeddedMediaImage').attr('src') ||
         $('meta[property="og:image"]').attr('content') ||
         null;
@@ -714,11 +754,539 @@ async function extractInstagram(rawUrl: string): Promise<ExtractedMediaResult | 
     }
   }
 
-  return null;
+  throw new Error(META_LOGIN_WALL_ERROR);
 }
 
 // ---------------------------------------------------------------------------
-// 3. X / Twitter Syndication Extractor
+// 3. Facebook Dedicated Extractor (Redirect Resolve + Desktop HTML JSON)
+// ---------------------------------------------------------------------------
+async function extractFacebook(rawUrl: string): Promise<ExtractedMediaResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 11000);
+
+  let response: Response;
+  let finalUrl: string;
+  try {
+    const res = await safeFetch(
+      rawUrl,
+      {
+        method: 'GET',
+        headers: buildNavigateHeaders(DESKTOP_UA),
+        signal: controller.signal,
+      },
+      6
+    );
+    response = res.response;
+    finalUrl = res.finalUrl;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (finalUrl.includes('/login') || finalUrl.includes('checkpoint')) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(META_LOGIN_WALL_ERROR);
+  }
+
+  if (!response.ok) {
+    throw new Error(META_LOGIN_WALL_ERROR);
+  }
+
+  let html = await response.text();
+  let $ = cheerio.load(html);
+
+  // Normalize m.facebook / mbasic.facebook -> www.facebook desktop if video JSON missing
+  const hasVideoFields = (body: string) =>
+    /(browser_native_hd_url|playable_url_quality_hd|browser_native_sd_url|playable_url|hd_src|sd_src)/.test(
+      body
+    );
+
+  if (!hasVideoFields(html)) {
+    try {
+      const canonical = new URL(finalUrl);
+      if (
+        canonical.hostname === 'm.facebook.com' ||
+        canonical.hostname === 'mbasic.facebook.com'
+      ) {
+        canonical.hostname = 'www.facebook.com';
+        const deskCtrl = new AbortController();
+        const deskTimer = setTimeout(() => deskCtrl.abort(), 7000);
+        try {
+          const deskRes = await safeFetch(canonical.toString(), {
+            method: 'GET',
+            headers: buildNavigateHeaders(DESKTOP_UA),
+            signal: deskCtrl.signal,
+          });
+          if (deskRes.response.ok && !deskRes.finalUrl.includes('/login')) {
+            html = await deskRes.response.text();
+            finalUrl = deskRes.finalUrl;
+            $ = cheerio.load(html);
+          }
+        } finally {
+          clearTimeout(deskTimer);
+        }
+      }
+    } catch {
+      // keep existing html
+    }
+  }
+
+  const videoCandidates: Array<{
+    url: string;
+    label: string;
+    height: number | null;
+    size: number | null;
+  }> = [];
+
+  const hdFields = [
+    ...html.matchAll(
+      /"(?:browser_native_hd_url|playable_url_quality_hd|hd_src)"\s*:\s*"([^"]+)"/g
+    ),
+  ];
+  for (const m of hdFields) {
+    const u = unescapeJsonStringLiteral(m[1]);
+    if (u.startsWith('http')) {
+      videoCandidates.push({
+        url: u,
+        label: '1080p / HD جودة عالية',
+        height: 1080,
+        size: null,
+      });
+    }
+  }
+
+  const sdFields = [
+    ...html.matchAll(
+      /"(?:browser_native_sd_url|playable_url|sd_src)"\s*:\s*"([^"]+)"/g
+    ),
+  ];
+  for (const m of sdFields) {
+    const u = unescapeJsonStringLiteral(m[1]);
+    if (u.startsWith('http')) {
+      videoCandidates.push({
+        url: u,
+        label: '480p / SD جودة قياسية',
+        height: 480,
+        size: null,
+      });
+    }
+  }
+
+  const ogVideo =
+    $('meta[property="og:video:secure_url"]').attr('content') ||
+    $('meta[property="og:video"]').attr('content') ||
+    $('video source').first().attr('src') ||
+    $('video').first().attr('src');
+  if (ogVideo && ogVideo.startsWith('http')) {
+    videoCandidates.push({
+      url: ogVideo,
+      label: 'جودة فيسبوك المتاحة (MP4)',
+      height: 720,
+      size: null,
+    });
+  }
+
+  const seen = new Set<string>();
+  const uniqueVideos = videoCandidates.filter((v) => {
+    if (!v.url || seen.has(v.url)) return false;
+    seen.add(v.url);
+    return true;
+  });
+
+  if (uniqueVideos.length === 0) {
+    throw new Error(META_LOGIN_WALL_ERROR);
+  }
+
+  await Promise.all(
+    uniqueVideos.slice(0, 4).map(async (v) => {
+      v.size = await probeContentLength(v.url, 1000);
+    })
+  );
+
+  uniqueVideos.sort((a, b) => (b.height || 0) - (a.height || 0));
+  const top = uniqueVideos[0];
+
+  const formats: ExtractedFormat[] = [
+    {
+      id: 'original-best',
+      label: `الجودة الأصلية الأعلى (${top.label})`,
+      height: top.height,
+      width: null,
+      fps: null,
+      ext: 'mp4',
+      vcodec: 'h264',
+      acodec: 'aac',
+      tbr: null,
+      filesize: top.size,
+      hasVideo: true,
+      hasAudio: true,
+      isOriginalBest: true,
+      directUrl: top.url,
+      clientHint: 'default',
+      mode: 'video',
+    },
+    ...uniqueVideos.map((v, idx) => ({
+      id: `fb-mp4-${idx}`,
+      label: v.label,
+      height: v.height,
+      width: null,
+      fps: null,
+      ext: 'mp4',
+      vcodec: 'h264',
+      acodec: 'aac',
+      tbr: null,
+      filesize: v.size,
+      hasVideo: true,
+      hasAudio: true,
+      isOriginalBest: false,
+      directUrl: v.url,
+      clientHint: 'default' as ClientUaHint,
+      mode: 'video' as ExtractedMode,
+    })),
+    {
+      id: 'fb-audio-mp3',
+      label: 'تحميل كملف صوتي MP3 / M4A',
+      height: null,
+      width: null,
+      fps: null,
+      ext: 'mp3',
+      vcodec: null,
+      acodec: 'mp3',
+      tbr: 192,
+      filesize: null,
+      hasVideo: false,
+      hasAudio: true,
+      isOriginalBest: false,
+      directUrl: top.url,
+      bitrate: 192,
+      clientHint: 'default',
+      mode: 'audio',
+    },
+  ];
+
+  const title =
+    $('meta[property="og:title"]').attr('content') ||
+    $('title').text().trim() ||
+    'فيديو فيسبوك';
+  const thumbnail =
+    $('meta[property="og:image"]').attr('content') ||
+    $('meta[name="twitter:image"]').attr('content') ||
+    null;
+
+  return {
+    id: String(Date.now()),
+    title: title.trim(),
+    thumbnail,
+    duration: 0,
+    uploader: 'Facebook',
+    webpage_url: finalUrl,
+    extractor: 'Facebook',
+    mediaType: 'video',
+    formats,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. TikTok Dedicated Extractor (Redirect + Set-Cookie Capture + Rehydration)
+// ---------------------------------------------------------------------------
+async function extractTikTok(rawUrl: string): Promise<ExtractedMediaResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 11000);
+
+  let response: Response;
+  let finalUrl: string;
+  let cookies: string;
+  try {
+    const res = await safeFetch(
+      rawUrl,
+      {
+        method: 'GET',
+        headers: buildNavigateHeaders(MOBILE_UA),
+        signal: controller.signal,
+      },
+      6,
+      { forwardCookiesOnRedirect: true }
+    );
+    response = res.response;
+    finalUrl = res.finalUrl;
+    cookies = res.cookies;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `رفض تيك توك الوصول للرابط (HTTP ${response.status}). تأكد أن المقطع عام.`
+    );
+  }
+
+  const html = await response.text();
+  const $ = cheerio.load(html);
+  const cookieToken = cookies
+    ? Buffer.from(cookies, 'utf8').toString('base64url')
+    : undefined;
+  const probeHeaders: Record<string, string> = {
+    'User-Agent': MOBILE_UA,
+    Referer: 'https://www.tiktok.com/',
+    ...(cookies ? { Cookie: cookies } : {}),
+  };
+
+  let itemStruct: {
+    id?: string;
+    desc?: string;
+    author?: { nickname?: string; uniqueId?: string };
+    video?: {
+      duration?: number;
+      height?: number;
+      width?: number;
+      cover?: string;
+      originCover?: string;
+      dynamicCover?: string;
+      playAddr?: string;
+      downloadAddr?: string;
+      bitrateInfo?: Array<{
+        GearName?: string;
+        Bitrate?: number;
+        PlayAddr?: {
+          UrlList?: string[];
+          Height?: number;
+          Width?: number;
+          DataSize?: number | string;
+        };
+      }>;
+    };
+    music?: {
+      playUrl?: string;
+      title?: string;
+    };
+  } | null = null;
+
+  const univScript = $('#__UNIVERSAL_DATA_FOR_REHYDRATION__').html();
+  if (univScript) {
+    try {
+      const json = JSON.parse(univScript);
+      itemStruct =
+        json?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct ||
+        null;
+    } catch {
+      itemStruct = null;
+    }
+  }
+
+  // Fallback to SIGI_STATE if __UNIVERSAL_DATA_FOR_REHYDRATION__ absent
+  if (!itemStruct) {
+    const sigiScript = $('#SIGI_STATE').html();
+    if (sigiScript) {
+      try {
+        const sigi = JSON.parse(sigiScript) as {
+          ItemModule?: Record<string, unknown>;
+        };
+        const firstKey = sigi.ItemModule ? Object.keys(sigi.ItemModule)[0] : '';
+        if (firstKey && sigi.ItemModule) {
+          itemStruct = sigi.ItemModule[firstKey] as typeof itemStruct;
+        }
+      } catch {
+        itemStruct = null;
+      }
+    }
+  }
+
+  if (!itemStruct?.video) {
+    throw new Error(
+      'تعذر استخراج بيانات الفيديو من تيك توك. قد يكون المقطع خاصاً أو يتطلب تحققاً.'
+    );
+  }
+
+  const title =
+    itemStruct.desc?.trim() ||
+    $('meta[property="og:title"]').attr('content')?.trim() ||
+    'فيديو تيك توك';
+  const uploader =
+    itemStruct.author?.nickname ||
+    itemStruct.author?.uniqueId ||
+    'TikTok';
+  const thumbnail =
+    itemStruct.video.originCover ||
+    itemStruct.video.cover ||
+    itemStruct.video.dynamicCover ||
+    $('meta[property="og:image"]').attr('content') ||
+    null;
+  const duration = Number(itemStruct.video.duration) || 0;
+
+  const rawCandidates: Array<{
+    url: string;
+    height: number | null;
+    width: number | null;
+    tbr: number | null;
+    size: number | null;
+    label: string;
+  }> = [];
+
+  const bitrateInfo = Array.isArray(itemStruct.video.bitrateInfo)
+    ? itemStruct.video.bitrateInfo
+    : [];
+
+  for (const bi of bitrateInfo) {
+    const addr = bi.PlayAddr?.UrlList?.[0];
+    if (!addr || !addr.startsWith('http')) continue;
+    const h = bi.PlayAddr?.Height || itemStruct.video.height || null;
+    const w = bi.PlayAddr?.Width || itemStruct.video.width || null;
+    const tbr = bi.Bitrate ? Math.round(bi.Bitrate / 1000) : null;
+    const sz = bi.PlayAddr?.DataSize ? Number(bi.PlayAddr.DataSize) : null;
+    rawCandidates.push({
+      url: addr,
+      height: h,
+      width: w,
+      tbr,
+      size: sz && Number.isFinite(sz) && sz > 0 ? sz : null,
+      label: h ? qualityTagForHeight(h) : bi.GearName || 'جودة MP4',
+    });
+  }
+
+  const fallbackAddrs = [
+    itemStruct.video.downloadAddr,
+    itemStruct.video.playAddr,
+  ].filter((u): u is string => Boolean(u && u.startsWith('http')));
+
+  for (const fbUrl of fallbackAddrs) {
+    if (!rawCandidates.some((c) => c.url === fbUrl)) {
+      const h = itemStruct.video.height || null;
+      rawCandidates.push({
+        url: fbUrl,
+        height: h,
+        width: itemStruct.video.width || null,
+        tbr: null,
+        size: null,
+        label: h ? qualityTagForHeight(h) : 'الجودة القياسية (MP4)',
+      });
+    }
+  }
+
+  const seenUrls = new Set<string>();
+  const uniqueVideos = rawCandidates.filter((c) => {
+    if (seenUrls.has(c.url)) return false;
+    seenUrls.add(c.url);
+    return true;
+  });
+
+  if (uniqueVideos.length === 0) {
+    throw new Error('لم يتم العثور على روابط تشغيل صالحة في صفحة تيك توك.');
+  }
+
+  await Promise.all(
+    uniqueVideos.slice(0, 4).map(async (v) => {
+      if (!v.size) {
+        v.size = await probeContentLength(v.url, 1100, probeHeaders);
+      }
+    })
+  );
+
+  uniqueVideos.sort(
+    (a, b) => (b.height || 0) - (a.height || 0) || (b.tbr || 0) - (a.tbr || 0)
+  );
+
+  const top = uniqueVideos[0];
+  const formats: ExtractedFormat[] = [
+    {
+      id: 'original-best',
+      label: `الجودة الأصلية الأعلى (${top.label})`,
+      height: top.height,
+      width: top.width,
+      fps: null,
+      ext: 'mp4',
+      vcodec: 'h264',
+      acodec: 'aac',
+      tbr: top.tbr,
+      filesize: top.size,
+      hasVideo: true,
+      hasAudio: true,
+      isOriginalBest: true,
+      directUrl: top.url,
+      clientHint: 'tiktok',
+      cookieToken,
+      mode: 'video',
+    },
+    ...uniqueVideos.map((v, idx) => ({
+      id: `tt-mp4-${idx}`,
+      label: v.tbr ? `${v.label} · ${v.tbr} kbps` : v.label,
+      height: v.height,
+      width: v.width,
+      fps: null,
+      ext: 'mp4',
+      vcodec: 'h264',
+      acodec: 'aac',
+      tbr: v.tbr,
+      filesize: v.size,
+      hasVideo: true,
+      hasAudio: true,
+      isOriginalBest: false,
+      directUrl: v.url,
+      clientHint: 'tiktok' as ClientUaHint,
+      cookieToken,
+      mode: 'video' as ExtractedMode,
+    })),
+  ];
+
+  const musicUrl = itemStruct.music?.playUrl;
+  if (musicUrl && musicUrl.startsWith('http')) {
+    const audioSize = await probeContentLength(musicUrl, 900, probeHeaders);
+    formats.push({
+      id: 'tt-audio-mp3',
+      label: 'تحميل الصوت الأصلي MP3',
+      height: null,
+      width: null,
+      fps: null,
+      ext: 'mp3',
+      vcodec: null,
+      acodec: 'mp3',
+      tbr: 192,
+      filesize: audioSize,
+      hasVideo: false,
+      hasAudio: true,
+      isOriginalBest: false,
+      directUrl: musicUrl,
+      bitrate: 192,
+      clientHint: 'tiktok',
+      cookieToken,
+      mode: 'audio',
+    });
+  } else {
+    formats.push({
+      id: 'tt-audio-mp3',
+      label: 'استخراج الصوت MP3 / M4A',
+      height: null,
+      width: null,
+      fps: null,
+      ext: 'mp3',
+      vcodec: null,
+      acodec: 'mp3',
+      tbr: 192,
+      filesize: null,
+      hasVideo: false,
+      hasAudio: true,
+      isOriginalBest: false,
+      directUrl: top.url,
+      bitrate: 192,
+      clientHint: 'tiktok',
+      cookieToken,
+      mode: 'audio',
+    });
+  }
+
+  return {
+    id: itemStruct.id || String(Date.now()),
+    title,
+    thumbnail,
+    duration,
+    uploader,
+    webpage_url: finalUrl,
+    extractor: 'TikTok',
+    mediaType: 'video',
+    formats,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. X / Twitter Syndication Extractor
 // ---------------------------------------------------------------------------
 async function extractTwitterSyndication(
   url: string
@@ -726,13 +1294,17 @@ async function extractTwitterSyndication(
   const match = /\/status\/(\d+)/.exec(url);
   if (!match) return null;
   const tweetId = match[1];
-  const synUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=ar&token=x`;
+  const synUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&token=x`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const { response } = await safeFetch(synUrl, {
-      headers: { 'User-Agent': DESKTOP_UA },
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        Accept: 'application/json',
+        Referer: 'https://platform.twitter.com/',
+      },
       signal: controller.signal,
     });
     if (!response.ok) return null;
@@ -1457,6 +2029,22 @@ export async function extractMediaMetadata(
   if (initialPlatform === 'youtube') {
     return extractYouTube(rawUrl);
   }
+  if (initialPlatform === 'instagram') {
+    return extractInstagram(rawUrl);
+  }
+  if (initialPlatform === 'facebook') {
+    return extractFacebook(rawUrl);
+  }
+  if (initialPlatform === 'tiktok') {
+    return extractTikTok(rawUrl);
+  }
+  if (initialPlatform === 'twitter') {
+    const synResult = await extractTwitterSyndication(rawUrl);
+    if (synResult) return synResult;
+    throw new Error(
+      'لم يتم العثور على فيديو أو صورة في تغريدة X. تأكد أن المنشور عام ويحتوي على وسائط.'
+    );
+  }
 
   // Resolve short links / check direct media headers
   const headController = new AbortController();
@@ -1492,13 +2080,23 @@ export async function extractMediaMetadata(
   }
 
   if (platform === 'instagram') {
-    const igResult = await extractInstagram(finalUrl);
-    if (igResult) return igResult;
+    return extractInstagram(finalUrl);
+  }
+
+  if (platform === 'facebook') {
+    return extractFacebook(finalUrl);
+  }
+
+  if (platform === 'tiktok') {
+    return extractTikTok(finalUrl);
   }
 
   if (platform === 'twitter') {
     const synResult = await extractTwitterSyndication(finalUrl);
     if (synResult) return synResult;
+    throw new Error(
+      'لم يتم العثور على فيديو أو صورة في تغريدة X. تأكد أن المنشور عام ويحتوي على وسائط.'
+    );
   }
 
   return extractHtmlOrDirectMedia(finalUrl, platform);

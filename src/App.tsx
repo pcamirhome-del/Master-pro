@@ -145,6 +145,7 @@ export default function App() {
       ext: format.ext || (format.mode === 'audio' ? 'mp3' : 'mp4'),
       bitrate: format.bitrate ? String(format.bitrate) : '192',
       clientHint: format.clientHint,
+      cookieToken: format.cookieToken,
       title: media.title,
       qualityLabel: format.label,
       mode: format.mode,

@@ -69,6 +69,7 @@ export function buildDownloadUrl(params: {
   filename: string;
   ext: string;
   clientHint?: ClientUaHint;
+  cookieToken?: string;
 }): string {
   const qs = new URLSearchParams({
     url: params.directUrl,
@@ -77,6 +78,9 @@ export function buildDownloadUrl(params: {
   });
   if (params.clientHint && params.clientHint !== 'default') {
     qs.set('ua', params.clientHint);
+  }
+  if (params.cookieToken) {
+    qs.set('ck', params.cookieToken);
   }
   return `/api/download?${qs.toString()}`;
 }
