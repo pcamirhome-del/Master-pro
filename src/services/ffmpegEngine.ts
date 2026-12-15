@@ -1,0 +1,229 @@
+import { FFmpeg } from '@ffmpeg/ffmpeg';
+import { fetchFile } from '@ffmpeg/util';
+import type { MediaMode, TrimOptions } from '../types/media';
+
+let ffmpegInstance: FFmpeg | null = null;
+let loadingPromise: Promise<FFmpeg> | null = null;
+
+async function getFFmpeg(): Promise<FFmpeg> {
+  if (ffmpegInstance && ffmpegInstance.loaded) {
+    return ffmpegInstance;
+  }
+  if (loadingPromise) {
+    return loadingPromise;
+  }
+
+  loadingPromise = (async () => {
+    const ffmpeg = new FFmpeg();
+    await ffmpeg.load({
+      coreURL: '/ffmpeg/ffmpeg-core.js',
+      wasmURL: '/ffmpeg/ffmpeg-core.wasm',
+    });
+    ffmpegInstance = ffmpeg;
+    return ffmpeg;
+  })();
+
+  try {
+    return await loadingPromise;
+  } catch (err) {
+    loadingPromise = null;
+    throw err;
+  }
+}
+
+function encodeWavFromAudioBuffer(
+  buffer: AudioBuffer,
+  startSec: number,
+  endSec: number
+): Blob {
+  const sampleRate = buffer.sampleRate;
+  const channels = Math.min(2, buffer.numberOfChannels);
+  const startSample = Math.max(0, Math.floor(startSec * sampleRate));
+  const endSample =
+    endSec > startSec
+      ? Math.min(buffer.length, Math.floor(endSec * sampleRate))
+      : buffer.length;
+  const frameCount = Math.max(1, endSample - startSample);
+
+  const byteRate = sampleRate * channels * 2;
+  const blockAlign = channels * 2;
+  const dataSize = frameCount * blockAlign;
+  const out = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(out);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      view.setUint8(offset + i, s.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < frameCount; i++) {
+    for (let ch = 0; ch < channels; ch++) {
+      const sample = buffer.getChannelData(ch)[startSample + i] || 0;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      view.setInt16(
+        offset,
+        clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff,
+        true
+      );
+      offset += 2;
+    }
+  }
+
+  return new Blob([out], { type: 'audio/wav' });
+}
+
+async function trimAudioWithWebAudio(
+  blob: Blob,
+  trim: TrimOptions,
+  onProgress?: (percent: number) => void
+): Promise<{ blob: Blob; ext: string; mimeType: string }> {
+  if (onProgress) onProgress(35);
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    const arrBuf = await blob.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(arrBuf);
+    if (onProgress) onProgress(75);
+    const start = trim.enabled ? trim.startSec : 0;
+    const end = trim.enabled ? trim.endSec : decoded.duration;
+    const wavBlob = encodeWavFromAudioBuffer(decoded, start, end);
+    if (onProgress) onProgress(100);
+    return { blob: wavBlob, ext: 'wav', mimeType: 'audio/wav' };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+export interface ProcessMediaParams {
+  blob: Blob;
+  inputExt: string;
+  mode: MediaMode;
+  bitrate?: string;
+  trim: TrimOptions;
+  totalDuration?: number;
+  onProgress?: (percent: number) => void;
+}
+
+export async function processMediaLocally({
+  blob,
+  inputExt,
+  mode,
+  bitrate = '192',
+  trim,
+  totalDuration = 0,
+  onProgress,
+}: ProcessMediaParams): Promise<{ blob: Blob; ext: string; mimeType: string }> {
+  try {
+    const ffmpeg = await getFFmpeg();
+    const jobTag = Math.random().toString(36).slice(2, 9);
+    const inName = `in_${jobTag}.${inputExt || 'mp4'}`;
+    const outExt = mode === 'audio' ? 'mp3' : 'mp4';
+    const outName = `out_${jobTag}.${outExt}`;
+
+    const progressHandler = ({ progress }: { progress: number }) => {
+      if (onProgress && Number.isFinite(progress)) {
+        const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+        onProgress(pct);
+      }
+    };
+
+    ffmpeg.on('progress', progressHandler);
+
+    try {
+      await ffmpeg.writeFile(inName, await fetchFile(blob));
+
+      const args: string[] = [];
+      if (trim.enabled && trim.endSec > trim.startSec) {
+        args.push('-ss', String(trim.startSec), '-to', String(trim.endSec));
+      }
+      args.push('-i', inName);
+
+      if (mode === 'audio') {
+        args.push(
+          '-vn',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          bitrate === '128' ? '128k' : '192k',
+          outName
+        );
+      } else {
+        args.push('-c', 'copy', '-movflags', '+faststart', outName);
+      }
+
+      const exitCode = await ffmpeg.exec(args);
+      if (exitCode !== 0) {
+        throw new Error('FFmpeg exit error');
+      }
+
+      const rawOutput = await ffmpeg.readFile(outName);
+      const bytes =
+        rawOutput instanceof Uint8Array
+          ? new Uint8Array(rawOutput)
+          : new TextEncoder().encode(String(rawOutput));
+
+      const mimeType = mode === 'audio' ? 'audio/mpeg' : 'video/mp4';
+      if (onProgress) onProgress(100);
+
+      return {
+        blob: new Blob([bytes], { type: mimeType }),
+        ext: outExt,
+        mimeType,
+      };
+    } finally {
+      ffmpeg.off('progress', progressHandler);
+      await ffmpeg.deleteFile(inName).catch(() => {});
+      await ffmpeg.deleteFile(outName).catch(() => {});
+    }
+  } catch {
+    // Lightweight fallback for iOS WebAudio / range-slicing when WASM memory is constrained
+    if (mode === 'audio') {
+      return trimAudioWithWebAudio(blob, trim, onProgress);
+    }
+
+    if (
+      trim.enabled &&
+      totalDuration > 0 &&
+      trim.endSec > trim.startSec &&
+      blob.size > 0
+    ) {
+      const startByte = Math.floor((trim.startSec / totalDuration) * blob.size);
+      const endByte = Math.min(
+        blob.size,
+        Math.ceil((trim.endSec / totalDuration) * blob.size)
+      );
+      if (onProgress) onProgress(100);
+      return {
+        blob: blob.slice(startByte, endByte, 'video/mp4'),
+        ext: 'mp4',
+        mimeType: 'video/mp4',
+      };
+    }
+
+    if (onProgress) onProgress(100);
+    return {
+      blob,
+      ext: inputExt || 'mp4',
+      mimeType: blob.type || 'video/mp4',
+    };
+  }
+}

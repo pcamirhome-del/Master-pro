@@ -1,0 +1,6 @@
+{
+  "name": "ميديا سيف برو — MediaSafe Pro",
+  "description": "تطبيق ويب تقدمي (PWA) يعمل محلياً وأوفلاين لتحميل وقص وتحويل وإدارة الفيديوهات والصوتيات والصور بخصوصية تامة بدون خوادم سحابية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

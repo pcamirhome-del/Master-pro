@@ -1,0 +1,373 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  DownloadCloud,
+  FolderHeart,
+  Home,
+  WifiOff,
+  CheckCircle2,
+  X,
+} from 'lucide-react';
+import { DownloaderTab } from './components/DownloaderTab';
+import { HomeBrowserTab } from './components/HomeBrowserTab';
+import { LibraryTab } from './components/LibraryTab';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  cancelDownloadJob,
+  pauseDownloadJob,
+  startOrResumeDownload,
+} from './services/downloadManager';
+import {
+  deleteLibraryItem,
+  getAllJobs,
+  getAllLibraryItems,
+  getPreference,
+  setPreference,
+} from './services/storage';
+import type {
+  DownloadJob,
+  InspectedMedia,
+  LibraryItem,
+  MediaFormat,
+  ProxyDownloadMessage,
+  TabId,
+  TrimOptions,
+} from './types/media';
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+  const [activeTab, setActiveTab] = useState<TabId>('home');
+  const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
+  const [externalInspectUrl, setExternalInspectUrl] = useState('');
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const t = window.setTimeout(() => setToastMessage(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [toastMessage]);
+
+  useEffect(() => {
+    (async () => {
+      const [savedTab, savedJobs, savedLibrary] = await Promise.all([
+        getPreference<TabId>('activeTab', 'home'),
+        getAllJobs(),
+        getAllLibraryItems(),
+      ]);
+      setActiveTab(savedTab);
+      setJobs(
+        savedJobs.map((j) =>
+          j.status === 'downloading' || j.status === 'processing'
+            ? { ...j, status: 'paused', speedBps: 0 }
+            : j
+        )
+      );
+      setLibraryItems(savedLibrary);
+    })();
+  }, []);
+
+  const handleTabChange = (tab: TabId) => {
+    setActiveTab(tab);
+    setPreference('activeTab', tab).catch(() => {});
+  };
+
+  const handleJobUpdate = useCallback((updatedJob: DownloadJob) => {
+    setJobs((prev) => {
+      const exists = prev.some((j) => j.id === updatedJob.id);
+      if (!exists) return [updatedJob, ...prev];
+      return prev.map((j) => (j.id === updatedJob.id ? updatedJob : j));
+    });
+  }, []);
+
+  const handleJobCompleted = useCallback(
+    (item: LibraryItem, jobId: string) => {
+      setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      setLibraryItems((prev) => [item, ...prev]);
+      showToast(`اكتمل تحميل "${item.title}" وتم حفظه في السجل.`);
+    },
+    [showToast]
+  );
+
+  const launchDownloadJob = useCallback(
+    (job: DownloadJob) => {
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      startOrResumeDownload(job, {
+        onJobUpdate: handleJobUpdate,
+        onJobCompleted: handleJobCompleted,
+      });
+    },
+    [handleJobUpdate, handleJobCompleted]
+  );
+
+  const handleStartFromDownloader = ({
+    media,
+    format,
+    trim,
+  }: {
+    media: InspectedMedia;
+    format: MediaFormat;
+    trim: TrimOptions;
+  }) => {
+    const job: DownloadJob = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      url: media.webpage_url,
+      directUrl: format.directUrl,
+      ext: format.ext || (format.mode === 'audio' ? 'mp3' : 'mp4'),
+      bitrate: format.bitrate ? String(format.bitrate) : '192',
+      title: media.title,
+      qualityLabel: format.label,
+      mode: format.mode,
+      mediaType: format.mode,
+      thumbnail: media.thumbnail,
+      duration: media.duration,
+      totalBytes: format.filesize,
+      downloadedBytes: 0,
+      speedBps: 0,
+      status: 'downloading',
+      trim,
+      ffmpegProgress: 0,
+      createdAt: Date.now(),
+    };
+    launchDownloadJob(job);
+    showToast(`بدأ تحميل "${media.title}" (${format.label})`);
+  };
+
+  const handleProxyDownload = useCallback(
+    (payload: ProxyDownloadMessage['payload']) => {
+      const job: DownloadJob = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        url: payload.url,
+        directUrl: payload.directUrl,
+        ext: payload.ext || (payload.mode === 'audio' ? 'mp3' : 'mp4'),
+        bitrate: payload.bitrate || '192',
+        title: payload.title,
+        qualityLabel: payload.qualityLabel,
+        mode: payload.mode,
+        mediaType: payload.mediaType,
+        thumbnail: payload.thumbnail,
+        duration: payload.duration || 0,
+        totalBytes: payload.filesize,
+        downloadedBytes: 0,
+        speedBps: 0,
+        status: 'downloading',
+        trim: { enabled: false, startSec: 0, endSec: 0 },
+        ffmpegProgress: 0,
+        createdAt: Date.now(),
+      };
+      launchDownloadJob(job);
+      showToast(`بدأ التحميل في الخلفية: ${payload.title}`);
+    },
+    [launchDownloadJob, showToast]
+  );
+
+  const handlePauseJob = (jobId: string) => {
+    pauseDownloadJob(jobId);
+  };
+
+  const handleResumeJob = (job: DownloadJob) => {
+    startOrResumeDownload(job, {
+      onJobUpdate: handleJobUpdate,
+      onJobCompleted: handleJobCompleted,
+    });
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    await cancelDownloadJob(jobId);
+    setJobs((prev) => prev.filter((j) => j.id !== jobId));
+  };
+
+  const handleDeleteLibraryItem = async (id: string) => {
+    await deleteLibraryItem(id);
+    setLibraryItems((prev) => prev.filter((i) => i.id !== id));
+    showToast('تم حذف الملف من التخزين المحلي.');
+  };
+
+  const activeJobCount = jobs.filter(
+    (j) => j.status === 'downloading' || j.status === 'processing'
+  ).length;
+
+  return (
+    <div
+      dir="rtl"
+      className="min-h-screen flex flex-col overflow-x-hidden pb-[calc(5.5rem+env(safe-area-inset-bottom))]"
+    >
+      <header className="border-b border-sky-400/15 bg-[#060d1f]/75 backdrop-blur-md">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-8">
+          <a
+            href="/"
+            onClick={(e) => {
+              e.preventDefault();
+              handleTabChange('home');
+            }}
+            className="text-lg sm:text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          >
+            ميديا سيف برو
+          </a>
+
+          <nav
+            aria-label="التنقل الرئيسي"
+            className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300"
+          >
+            <button
+              type="button"
+              onClick={() => handleTabChange('home')}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                activeTab === 'home'
+                  ? 'border-sky-400 text-white'
+                  : 'border-transparent hover:text-white'
+              }`}
+            >
+              الرئيسية
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTabChange('download')}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                activeTab === 'download'
+                  ? 'border-sky-400 text-white'
+                  : 'border-transparent hover:text-white'
+              }`}
+            >
+              تحميل
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTabChange('library')}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                activeTab === 'library'
+                  ? 'border-sky-400 text-white'
+                  : 'border-transparent hover:text-white'
+              }`}
+            >
+              السجل
+            </button>
+          </nav>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <PWAInstallButton />
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 pt-4 space-y-5">
+        {!isOnline && (
+          <div className="fluent-glass rounded-2xl p-3 border-amber-400/35 bg-amber-950/25 flex items-center gap-2.5 text-xs sm:text-sm text-amber-200">
+            <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              أنت في وضع عدم الاتصال (Offline) — يمكنك تشغيل وحفظ ومشاركة ملفاتك
+              المحفوظة في السجل بدون إنترنت.
+            </span>
+          </div>
+        )}
+
+        {activeTab === 'home' && (
+          <HomeBrowserTab
+            onProxyDownload={handleProxyDownload}
+            onOpenDirectUrl={(url) => {
+              setExternalInspectUrl(url);
+              handleTabChange('download');
+            }}
+          />
+        )}
+
+        {activeTab === 'download' && (
+          <DownloaderTab
+            externalUrl={externalInspectUrl}
+            onClearExternalUrl={() => setExternalInspectUrl('')}
+            jobs={jobs}
+            onStartDownload={handleStartFromDownloader}
+            onPauseJob={handlePauseJob}
+            onResumeJob={handleResumeJob}
+            onCancelJob={handleCancelJob}
+          />
+        )}
+
+        {activeTab === 'library' && (
+          <LibraryTab
+            items={libraryItems}
+            onDeleteItem={handleDeleteLibraryItem}
+            onNotify={showToast}
+          />
+        )}
+
+        <footer className="pt-6 pb-4 border-t border-sky-400/15 text-center text-xs text-slate-400 font-mono-tech">
+          Developed by Amir Lamay | Offline Media Engine
+        </footer>
+      </main>
+
+      {toastMessage && (
+        <div className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-4 right-4 sm:left-6 sm:right-auto sm:max-w-sm z-40 fluent-glass rounded-2xl p-3.5 border-sky-400/45 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="text-xs text-slate-100 leading-snug">
+              {toastMessage}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToastMessage(null)}
+            aria-label="إغلاق التنبيه"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      <nav
+        aria-label="شريط التنقل السفلي"
+        className="fixed bottom-0 left-0 right-0 z-40 fluent-nav-bar pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="max-w-3xl mx-auto grid grid-cols-3 items-center h-16">
+          <button
+            type="button"
+            onClick={() => handleTabChange('home')}
+            className={`h-full min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              activeTab === 'home'
+                ? 'text-sky-400'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Home className="w-5 h-5" />
+            <span className="text-[11px] font-semibold">الرئيسية</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleTabChange('download')}
+            className={`h-full min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              activeTab === 'download'
+                ? 'text-sky-400'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <DownloadCloud className="w-5 h-5" />
+            <span className="text-[11px] font-semibold">
+              تحميل{activeJobCount > 0 ? ` (${activeJobCount})` : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleTabChange('library')}
+            className={`h-full min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              activeTab === 'library'
+                ? 'text-sky-400'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <FolderHeart className="w-5 h-5" />
+            <span className="text-[11px] font-semibold">
+              السجل{libraryItems.length > 0 ? ` (${libraryItems.length})` : ''}
+            </span>
+          </button>
+        </div>
+      </nav>
+    </div>
+  );
+}
