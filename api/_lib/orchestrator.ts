@@ -57,6 +57,16 @@ export type DiagnosticCode =
   | 'deadline_reached'
   | 'no_media_links_parsed';
 
+export interface ExtractionCounts {
+  total: number;
+  skippedByClient: number;
+  http403: number;
+  http429: number;
+  challenge: number;
+  parseFailed: number;
+  timeout: number;
+}
+
 export interface OrchestratorFailurePayload {
   error: string;
   succeededId: null;
@@ -67,6 +77,7 @@ export interface OrchestratorFailurePayload {
   phase: ExtractionPhase;
   deadlineReached?: boolean;
   diagnosticCode?: DiagnosticCode;
+  counts?: ExtractionCounts;
 }
 
 const PER_ADAPTER_TIMEOUT_MS = 5500;
@@ -146,11 +157,15 @@ function displayPlatformName(platform: SupportedPlatform): string {
   }
 }
 
-function isBlockedOrChallenge(status: number, body: string): boolean {
-  if (status === 403 || status === 429 || status === 503) return true;
-  if (!body) return false;
+type BlockReason = 'http403' | 'http429' | 'challenge';
+type ProviderFailureReason = BlockReason | 'parseFailed' | 'timeout';
+
+function classifyBlockReason(status: number, body: string): BlockReason | null {
+  if (status === 403) return 'http403';
+  if (status === 429) return 'http429';
+  if (!body) return null;
   const sample = body.slice(0, 14000).toLowerCase();
-  return (
+  if (
     sample.includes('just a moment...') ||
     sample.includes('cf-chl-') ||
     sample.includes('challenge-platform') ||
@@ -158,9 +173,31 @@ function isBlockedOrChallenge(status: number, body: string): boolean {
     sample.includes('g-recaptcha') ||
     sample.includes('hcaptcha') ||
     sample.includes('attention required! | cloudflare') ||
-    sample.includes('access denied') ||
     sample.includes('enable javascript and cookies to continue')
-  );
+  ) {
+    return 'challenge';
+  }
+  return null;
+}
+
+function emptyCounts(total = 0, skippedByClient = 0): ExtractionCounts {
+  return {
+    total,
+    skippedByClient,
+    http403: 0,
+    http429: 0,
+    challenge: 0,
+    parseFailed: 0,
+    timeout: 0,
+  };
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err && typeof err === 'object' && 'name' in err) {
+    return (err as { name?: string }).name === 'AbortError';
+  }
+  return false;
 }
 
 function isAdOrForeignHost(hostname: string): boolean {
@@ -223,7 +260,10 @@ async function probeRemoteIsMedia(
     });
     await response.body?.cancel().catch(() => {});
     if (isAdOrForeignHost(new URL(finalUrl).hostname)) return 'html';
-    if (!response.ok) return 'unknown';
+    // Ignore unsupported HEAD responses (e.g. 405/501) or non-OK HEAD status
+    if (!response.ok || response.status === 405 || response.status === 501) {
+      return 'unknown';
+    }
     const ct = (response.headers.get('content-type') || '').toLowerCase();
     if (ct.includes('text/html')) return 'html';
     if (ct.startsWith('video/')) return 'video';
@@ -711,6 +751,7 @@ interface ProviderAttemptOutcome {
   id: string;
   ok: boolean;
   blocked: boolean;
+  reason?: ProviderFailureReason;
   result?: ExtractedMediaResult;
 }
 
@@ -722,7 +763,9 @@ async function runCobaltProvider(
 ): Promise<ProviderAttemptOutcome> {
   const endpoint = process.env.COBALT_API_URL?.trim() || 'https://api.cobalt.tools/';
   const validEndpoint = await validatePublicHttpUrl(endpoint);
-  if (!validEndpoint) return { id: provider.id, ok: false, blocked: false };
+  if (!validEndpoint) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
 
   const { response, finalUrl } = await safeFetch(validEndpoint.toString(), {
     method: 'POST',
@@ -739,14 +782,17 @@ async function runCobaltProvider(
   });
 
   if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
-    return { id: provider.id, ok: false, blocked: true };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const rawText = await response.text().catch(() => '');
-  if (isBlockedOrChallenge(response.status, rawText)) {
-    return { id: provider.id, ok: false, blocked: true };
+  const blockReason = classifyBlockReason(response.status, rawText);
+  if (blockReason) {
+    return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
-  if (!response.ok) return { id: provider.id, ok: false, blocked: false };
+  if (!response.ok) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
 
   let data: {
     status?: string;
@@ -757,7 +803,7 @@ async function runCobaltProvider(
   try {
     data = JSON.parse(rawText);
   } catch {
-    return { id: provider.id, ok: false, blocked: false };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const qualities: ParsedQuality[] = [];
@@ -829,19 +875,29 @@ async function runLoaderProvider(
   });
 
   const text = await response.text().catch(() => '');
-  if (isBlockedOrChallenge(response.status, text)) {
-    return { id: provider.id, ok: false, blocked: true };
+  const blockReason = classifyBlockReason(response.status, text);
+  if (blockReason) {
+    return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
-  if (!response.ok) return { id: provider.id, ok: false, blocked: false };
+  if (!response.ok) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
 
-  const json = JSON.parse(text) as {
+  let json: {
     success?: boolean;
     id?: string;
     title?: string;
     info?: { image?: string };
     download_url?: string;
   };
-  if (!json.success) return { id: provider.id, ok: false, blocked: false };
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
+  if (!json.success) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
 
   if (json.download_url) {
     const validMedia = await validatePublicHttpUrl(json.download_url);
@@ -899,14 +955,18 @@ async function runFormOrAjaxProvider(
     { forwardCookiesOnRedirect: true }
   );
 
-  // Reject foreign/ad redirects (e.g., redirecting to google.com)
+  // Reject foreign/ad redirects safely without misclassifying them as HTTP block/rate-limit
   if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
-    return { id: provider.id, ok: false, blocked: true };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const landingHtml = await landingRes.text().catch(() => '');
-  if (isBlockedOrChallenge(landingRes.status, landingHtml)) {
-    return { id: provider.id, ok: false, blocked: true };
+  const landingBlock = classifyBlockReason(landingRes.status, landingHtml);
+  if (landingBlock) {
+    return { id: provider.id, ok: false, blocked: true, reason: landingBlock };
+  }
+  if (!landingRes.ok) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const $ = cheerio.load(landingHtml);
@@ -941,15 +1001,19 @@ async function runFormOrAjaxProvider(
   });
 
   if (actions.size === 0) {
-    return { id: provider.id, ok: false, blocked: false };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const fieldName = provider.urlFields?.[0] || 'url';
   const csrfHeader = hiddenFields['csrf-token'] || hiddenFields['_token'];
-  let sawBlocked = false;
+  let blockReason: BlockReason | null = null;
+  let sawTimeout = false;
 
   for (const actionUrl of actions) {
-    if (signal.aborted) break;
+    if (signal.aborted) {
+      sawTimeout = true;
+      break;
+    }
 
     const isJsonApi = /\/api\/(?:convert|downloader)|\/tasks$/i.test(actionUrl);
     const headers: Record<string, string> = {
@@ -974,25 +1038,31 @@ async function runFormOrAjaxProvider(
       body = params.toString();
     }
 
-    const { response: postRes, finalUrl: postFinalUrl } = await safeFetch(actionUrl, {
-      method: 'POST',
-      headers,
-      body,
-      signal,
-    }).catch(() => ({
-      response: null as unknown as Response,
-      finalUrl: actionUrl,
-    }));
+    let postRes: Response | null = null;
+    let postFinalUrl = actionUrl;
+    try {
+      const fetched = await safeFetch(actionUrl, {
+        method: 'POST',
+        headers,
+        body,
+        signal,
+      });
+      postRes = fetched.response;
+      postFinalUrl = fetched.finalUrl;
+    } catch (err) {
+      if (isAbortError(err, signal)) sawTimeout = true;
+      continue;
+    }
 
     if (!postRes) continue;
     if (isAdOrForeignHost(new URL(postFinalUrl).hostname)) {
-      sawBlocked = true;
       continue;
     }
 
     const rawBody = await postRes.text().catch(() => '');
-    if (isBlockedOrChallenge(postRes.status, rawBody)) {
-      sawBlocked = true;
+    const postBlock = classifyBlockReason(postRes.status, rawBody);
+    if (postBlock) {
+      blockReason = blockReason || postBlock;
       continue;
     }
     if (!postRes.ok) continue;
@@ -1022,7 +1092,15 @@ async function runFormOrAjaxProvider(
     }
   }
 
-  return { id: provider.id, ok: false, blocked: sawBlocked };
+  if (blockReason) {
+    return { id: provider.id, ok: false, blocked: true, reason: blockReason };
+  }
+  return {
+    id: provider.id,
+    ok: false,
+    blocked: false,
+    reason: sawTimeout ? 'timeout' : 'parseFailed',
+  };
 }
 
 async function resolveTikWmMediaUrl(raw?: string): Promise<string | null> {
@@ -1037,7 +1115,8 @@ async function resolveTikWmMediaUrl(raw?: string): Promise<string | null> {
   if (!valid || isAdOrForeignHost(valid.hostname)) return null;
   if (!isDirectMediaCandidateUrl(valid.toString(), 'www.tikwm.com')) {
     const probed = await probeRemoteIsMedia(valid.toString(), 1800);
-    if (probed !== 'video' && probed !== 'audio' && probed !== 'image') {
+    // Reject only confirmed HTML/foreign pages; tolerate CDNs that do not support HEAD
+    if (probed === 'html') {
       return null;
     }
   }
@@ -1066,14 +1145,17 @@ async function runTikWmProvider(
   });
 
   if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
-    return { id: provider.id, ok: false, blocked: true };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const text = await response.text().catch(() => '');
-  if (isBlockedOrChallenge(response.status, text)) {
-    return { id: provider.id, ok: false, blocked: true };
+  const blockReason = classifyBlockReason(response.status, text);
+  if (blockReason) {
+    return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
-  if (!response.ok) return { id: provider.id, ok: false, blocked: false };
+  if (!response.ok) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
 
   let json: {
     code?: number;
@@ -1095,13 +1177,11 @@ async function runTikWmProvider(
   try {
     json = JSON.parse(text);
   } catch {
-    return { id: provider.id, ok: false, blocked: false };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   if (json.code !== 0 || !json.data) {
-    const msg = (json.msg || '').toLowerCase();
-    const isRateLimited = msg.includes('limit') || msg.includes('frequently');
-    return { id: provider.id, ok: false, blocked: isRateLimited };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const d = json.data;
@@ -1218,8 +1298,13 @@ async function executeProviderAttempt(
       return await runLoaderProvider(provider, targetUrl, platform, controller.signal);
     }
     return await runFormOrAjaxProvider(provider, targetUrl, platform, controller.signal);
-  } catch {
-    return { id: provider.id, ok: false, blocked: false };
+  } catch (err) {
+    return {
+      id: provider.id,
+      ok: false,
+      blocked: false,
+      reason: isAbortError(err, controller.signal) ? 'timeout' : 'parseFailed',
+    };
   } finally {
     clearTimeout(timer);
     parentSignal.removeEventListener('abort', onParentAbort);
@@ -1236,6 +1321,10 @@ async function raceProviderBatch(
   winner: OrchestratorSuccessPayload | null;
   failedIds: string[];
   blockedIds: string[];
+  counts: Pick<
+    ExtractionCounts,
+    'http403' | 'http429' | 'challenge' | 'parseFailed' | 'timeout'
+  >;
   deadlineReached: boolean;
 }> {
   const startedAt = Date.now();
@@ -1243,12 +1332,20 @@ async function raceProviderBatch(
   const batchController = new AbortController();
   const failedIds: string[] = [];
   const blockedIds: string[] = [];
+  const counts = {
+    http403: 0,
+    http429: 0,
+    challenge: 0,
+    parseFailed: 0,
+    timeout: 0,
+  };
 
   if (batch.length === 0 || remainingGlobalMs < 800) {
     return {
       winner: null,
       failedIds,
       blockedIds,
+      counts,
       deadlineReached: remainingGlobalMs < 800,
     };
   }
@@ -1262,11 +1359,15 @@ async function raceProviderBatch(
       if (settled) return;
       settled = true;
       batchController.abort();
+      if (deadlineHit) {
+        counts.timeout += remaining;
+      }
       // Do NOT blame providers aborted solely because the global deadline expired
       resolve({
         winner,
         failedIds: deadlineHit ? [] : failedIds,
         blockedIds: deadlineHit ? [] : blockedIds,
+        counts,
         deadlineReached: deadlineHit,
       });
     };
@@ -1306,11 +1407,22 @@ async function raceProviderBatch(
             });
             return;
           }
-          if (outcome.blocked) blockedIds.push(outcome.id);
-          else failedIds.push(outcome.id);
+          if (outcome.blocked) {
+            blockedIds.push(outcome.id);
+            if (outcome.reason === 'http403') counts.http403 += 1;
+            else if (outcome.reason === 'http429') counts.http429 += 1;
+            else if (outcome.reason === 'challenge') counts.challenge += 1;
+          } else {
+            failedIds.push(outcome.id);
+            if (outcome.reason === 'timeout') counts.timeout += 1;
+            else counts.parseFailed += 1;
+          }
         })
         .catch(() => {
-          if (!settled && !deadlineHit) failedIds.push(provider.id);
+          if (!settled && !deadlineHit) {
+            failedIds.push(provider.id);
+            counts.parseFailed += 1;
+          }
         })
         .finally(() => {
           remaining -= 1;
@@ -1368,6 +1480,8 @@ export async function runOrchestratedExtraction(
         hasMoreInPhase: false,
         phase,
         deadlineReached: true,
+        diagnosticCode: 'deadline_reached',
+        counts: emptyCounts(0, 0),
       },
     };
   }
@@ -1376,11 +1490,15 @@ export async function runOrchestratedExtraction(
   if (phase === 'primary') {
     const startedAt = Date.now();
     const primaryBudget = Math.min(6500, globalDeadlineAt - startedAt);
+    let primaryTimedOut = false;
     try {
       const nativeResult = await Promise.race([
         extractMediaMetadata(targetUrl),
         new Promise<null>((_, reject) =>
-          setTimeout(() => reject(new Error('timeout')), primaryBudget)
+          setTimeout(() => {
+            primaryTimedOut = true;
+            reject(new Error('timeout'));
+          }, primaryBudget)
         ),
       ]);
       if (nativeResult && nativeResult.formats && nativeResult.formats.length > 0) {
@@ -1405,6 +1523,10 @@ export async function runOrchestratedExtraction(
       // proceed smoothly to platform batch racing
     }
 
+    const primaryCounts = emptyCounts(1, 0);
+    if (primaryTimedOut) primaryCounts.timeout = 1;
+    else primaryCounts.parseFailed = 1;
+
     return {
       ok: false,
       payload: {
@@ -1415,6 +1537,7 @@ export async function runOrchestratedExtraction(
         nextOffset: 0,
         hasMoreInPhase: false,
         phase: 'primary',
+        counts: primaryCounts,
       },
     };
   }
@@ -1423,9 +1546,16 @@ export async function runOrchestratedExtraction(
   if (phase === 'platform') {
     const platformKey: Exclude<RegistryPlatform, 'fallback'> | null =
       platform === 'web' ? null : platform;
+    const allPlatformProviders = platformKey
+      ? getProvidersForPlatform(platformKey, new Set())
+      : [];
+    const total = allPlatformProviders.length;
+    const skippedByClient = allPlatformProviders.filter((p) =>
+      excludeSet.has(p.id)
+    ).length;
     const candidates = platformKey
       ? orderWithPriority(
-          getProvidersForPlatform(platformKey, excludeSet),
+          allPlatformProviders.filter((p) => !excludeSet.has(p.id)),
           options.prioritizeProviderIds || []
         )
       : [];
@@ -1445,11 +1575,19 @@ export async function runOrchestratedExtraction(
     const nextOffset = batchOffset + slice.length;
     const deadlineReached =
       raceResult.deadlineReached || Date.now() >= globalDeadlineAt - 1000;
+    const hasMoreInPhase = !deadlineReached && nextOffset < candidates.length;
+    const counts: ExtractionCounts = {
+      total,
+      skippedByClient,
+      ...raceResult.counts,
+    };
     const diagnosticCode: DiagnosticCode = deadlineReached
       ? 'deadline_reached'
-      : slice.length === 0 && candidates.length === 0
+      : total > 0 && skippedByClient >= total
       ? 'all_providers_blocked'
-      : raceResult.blockedIds.length > 0 && raceResult.failedIds.length === 0
+      : !hasMoreInPhase &&
+        raceResult.blockedIds.length > 0 &&
+        raceResult.failedIds.length === 0
       ? 'all_providers_blocked'
       : 'no_media_links_parsed';
 
@@ -1461,17 +1599,23 @@ export async function runOrchestratedExtraction(
         failedIds: deadlineReached ? [] : raceResult.failedIds,
         blockedIds: deadlineReached ? [] : raceResult.blockedIds,
         nextOffset,
-        hasMoreInPhase: !deadlineReached && nextOffset < candidates.length,
+        hasMoreInPhase,
         phase: 'platform',
         deadlineReached,
         diagnosticCode,
+        counts,
       },
     };
   }
 
   // Phase 3: Global fallback batch racing (only invoked after platform tier fails)
+  const allFallbackProviders = getFallbackProviders(new Set());
+  const fbTotal = allFallbackProviders.length;
+  const fbSkippedByClient = allFallbackProviders.filter((p) =>
+    excludeSet.has(p.id)
+  ).length;
   const fallbackCandidates = orderWithPriority(
-    getFallbackProviders(excludeSet),
+    allFallbackProviders.filter((p) => !excludeSet.has(p.id)),
     options.prioritizeProviderIds || []
   );
   const fbSlice = fallbackCandidates.slice(batchOffset, batchOffset + batchSize);
@@ -1489,11 +1633,19 @@ export async function runOrchestratedExtraction(
   const nextOffset = batchOffset + fbSlice.length;
   const deadlineReached =
     fbRace.deadlineReached || Date.now() >= globalDeadlineAt - 1000;
+  const hasMoreInPhase = !deadlineReached && nextOffset < fallbackCandidates.length;
+  const fbCounts: ExtractionCounts = {
+    total: fbTotal,
+    skippedByClient: fbSkippedByClient,
+    ...fbRace.counts,
+  };
   const diagnosticCode: DiagnosticCode = deadlineReached
     ? 'deadline_reached'
-    : fbSlice.length === 0 && fallbackCandidates.length === 0
+    : fbTotal > 0 && fbSkippedByClient >= fbTotal
     ? 'all_providers_blocked'
-    : fbRace.blockedIds.length > 0 && fbRace.failedIds.length === 0
+    : !hasMoreInPhase &&
+      fbRace.blockedIds.length > 0 &&
+      fbRace.failedIds.length === 0
     ? 'all_providers_blocked'
     : 'no_media_links_parsed';
 
@@ -1505,10 +1657,11 @@ export async function runOrchestratedExtraction(
       failedIds: deadlineReached ? [] : fbRace.failedIds,
       blockedIds: deadlineReached ? [] : fbRace.blockedIds,
       nextOffset,
-      hasMoreInPhase: !deadlineReached && nextOffset < fallbackCandidates.length,
+      hasMoreInPhase,
       phase: 'fallback',
       deadlineReached,
       diagnosticCode,
+      counts: fbCounts,
     },
   };
 }

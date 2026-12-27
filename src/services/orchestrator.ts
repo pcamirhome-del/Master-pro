@@ -9,6 +9,7 @@ interface CircuitRecord {
   successes: number;
   cooldownUntil: number;
   avgLatencyMs: number;
+  reason?: 'blocked' | 'transient';
 }
 
 type CircuitMap = Record<string, CircuitRecord>;
@@ -28,13 +29,39 @@ interface ExtractApiResponse extends InspectedMedia {
   _meta?: ExtractApiMeta;
 }
 
-type DiagnosticCode =
+export type DiagnosticCode =
   | 'short_url_resolve_failed'
   | 'private_or_unavailable'
   | 'photo_post_unsupported'
   | 'all_providers_blocked'
   | 'deadline_reached'
   | 'no_media_links_parsed';
+
+export interface ExtractionCounts {
+  total: number;
+  skippedByClient: number;
+  http403: number;
+  http429: number;
+  challenge: number;
+  parseFailed: number;
+  timeout: number;
+}
+
+export class ExtractionError extends Error {
+  diagnosticCode?: DiagnosticCode;
+  counts?: ExtractionCounts;
+
+  constructor(
+    message: string,
+    diagnosticCode?: DiagnosticCode,
+    counts?: ExtractionCounts
+  ) {
+    super(message);
+    this.name = 'ExtractionError';
+    this.diagnosticCode = diagnosticCode;
+    this.counts = counts;
+  }
+}
 
 interface ExtractApiFailure {
   error?: string;
@@ -45,6 +72,7 @@ interface ExtractApiFailure {
   hasMoreInPhase?: boolean;
   deadlineReached?: boolean;
   diagnosticCode?: DiagnosticCode;
+  counts?: ExtractionCounts;
 }
 
 const DIAGNOSTIC_MESSAGES: Record<DiagnosticCode, string> = {
@@ -55,7 +83,7 @@ const DIAGNOSTIC_MESSAGES: Record<DiagnosticCode, string> = {
   photo_post_unsupported:
     'تعذر استخراج صور هذا المنشور حالياً. تأكد أن المنشور عام ثم اضغط «إعادة المحاولة».',
   all_providers_blocked:
-    'تم تقييد جميع مسارات الاستخراج مؤقتاً من السحابة. انتظر قليلاً أو اضغط «إعادة المحاولة».',
+    'تم تقييد مسارات الاستخراج مؤقتاً. يمكنك الانتظار قليلاً أو الضغط على «إعادة ضبط المسارات والمحاولة».',
   deadline_reached:
     'انتهت المهلة الزمنية لمحاولة الاستخراج قبل اكتمال باقي المسارات. اضغط «إعادة المحاولة».',
   no_media_links_parsed:
@@ -63,7 +91,8 @@ const DIAGNOSTIC_MESSAGES: Record<DiagnosticCode, string> = {
 };
 
 const CIRCUIT_STORAGE_KEY = 'mediasafe-provider-cb-v1';
-const COOLDOWN_MS = 45 * 60 * 1000; // 45 minutes
+const BLOCKED_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes for explicit block/rate-limit
+const TRANSIENT_COOLDOWN_MS = 60 * 1000; // 1 minute for transient errors
 const FAILURE_THRESHOLD = 2;
 const BATCH_SIZE = 3;
 const PHASE_TIMEOUT_MS = 9500;
@@ -84,20 +113,38 @@ function loadCircuitMap(): CircuitMap {
 
     const now = Date.now();
     const map = parsed as CircuitMap;
-    // Automatically transition Open -> Half-Open once the 45-minute cooldown elapses
+    let clamped = false;
+    // Automatically transition Open -> Half-Open once cooldown elapses,
+    // and clamp legacy 45-minute cooldown timestamps down to max 5m/1m.
     for (const [id, rec] of Object.entries(map)) {
       if (!rec || typeof rec !== 'object') continue;
-      if (rec.state === 'open' && rec.cooldownUntil <= now) {
-        map[id] = { ...rec, state: 'half-open' };
+      const maxAllowed =
+        rec.reason === 'transient' ? TRANSIENT_COOLDOWN_MS : BLOCKED_COOLDOWN_MS;
+      const normalizedCooldown =
+        rec.cooldownUntil > now + maxAllowed ? now + maxAllowed : rec.cooldownUntil || 0;
+      if (normalizedCooldown !== rec.cooldownUntil) {
+        clamped = true;
+      }
+
+      if (rec.state === 'open' && normalizedCooldown <= now) {
+        map[id] = { ...rec, state: 'half-open', cooldownUntil: normalizedCooldown };
+        clamped = true;
       } else if (!rec.state) {
         map[id] = {
-          state: rec.cooldownUntil > now ? 'open' : 'closed',
+          state: normalizedCooldown > now ? 'open' : 'closed',
           failures: rec.failures || 0,
           successes: rec.successes || 0,
-          cooldownUntil: rec.cooldownUntil || 0,
+          cooldownUntil: normalizedCooldown,
           avgLatencyMs: rec.avgLatencyMs || 0,
+          reason: rec.reason,
         };
+        clamped = true;
+      } else if (normalizedCooldown !== rec.cooldownUntil) {
+        map[id] = { ...rec, cooldownUntil: normalizedCooldown };
       }
+    }
+    if (clamped) {
+      saveCircuitMap(map);
     }
     return map;
   } catch {
@@ -113,12 +160,55 @@ function saveCircuitMap(map: CircuitMap): void {
   }
 }
 
-/** Returns opaque provider IDs currently in the Open state (within 45m cooldown). */
+/** Returns opaque provider IDs currently in the Open state (within cooldown). */
 function getSkipIds(map: CircuitMap): string[] {
   const now = Date.now();
   return Object.entries(map)
     .filter(([, rec]) => rec.state === 'open' && rec.cooldownUntil > now)
     .map(([id]) => id);
+}
+
+function getPlatformIdPrefixes(url: string): string[] {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    if (h.includes('facebook.com') || h.includes('fb.watch') || h.includes('fb.com')) {
+      return ['fb-', 'shared-01', 'shared-02', 'fbk-'];
+    }
+    if (h.includes('tiktok.com') || h.includes('vm.tiktok.com') || h.includes('vt.tiktok.com')) {
+      return ['tt-', 'shared-', 'fbk-'];
+    }
+    if (h.includes('twitter.com') || h.includes('x.com') || h.includes('t.co')) {
+      return ['tw-', 'shared-', 'fbk-'];
+    }
+    if (h.includes('instagram.com') || h.includes('instagr.am')) {
+      return ['ig-', 'shared-', 'fbk-'];
+    }
+    if (h.includes('youtube.com') || h.includes('youtu.be')) {
+      return ['yt-', 'shared-03', 'shared-04', 'fbk-'];
+    }
+    if (h.includes('pinterest.') || h.includes('pin.it')) {
+      return ['pi-', 'shared-01', 'fbk-'];
+    }
+  } catch {
+    // malformed URL
+  }
+  return ['shared-', 'fbk-'];
+}
+
+/** Clears circuit-breaker cooldown records ONLY for this platform in localStorage (never IndexedDB). */
+export function resetPlatformCircuit(url: string): void {
+  const prefixes = getPlatformIdPrefixes(url);
+  const map = loadCircuitMap();
+  let changed = false;
+  for (const id of Object.keys(map)) {
+    if (prefixes.some((prefix) => id === prefix || id.startsWith(prefix))) {
+      delete map[id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveCircuitMap(map);
+  }
 }
 
 function getPrioritizedIds(map: CircuitMap): string[] {
@@ -177,14 +267,15 @@ function recordOutcome(
       avgLatencyMs: 0,
     };
     const failures = prev.failures + 1;
-    // Half-Open failure immediately re-opens for another 45m cooldown;
-    // Closed opens after FAILURE_THRESHOLD consecutive failures.
+    // Half-Open failure immediately re-opens for 1m transient cooldown;
+    // Closed opens after FAILURE_THRESHOLD consecutive failures for 1m.
     const shouldOpen = prev.state === 'half-open' || failures >= FAILURE_THRESHOLD;
     map[id] = {
       ...prev,
       state: shouldOpen ? 'open' : 'closed',
       failures,
-      cooldownUntil: shouldOpen ? now + COOLDOWN_MS : 0,
+      cooldownUntil: shouldOpen ? now + TRANSIENT_COOLDOWN_MS : 0,
+      reason: shouldOpen ? 'transient' : prev.reason,
     };
     dirty = true;
   }
@@ -197,11 +288,13 @@ function recordOutcome(
       cooldownUntil: 0,
       avgLatencyMs: 0,
     };
+    // Explicit 403/429/challenge opens for 5 minutes (not 45 minutes)
     map[id] = {
       ...prev,
       state: 'open',
       failures: prev.failures + 1,
-      cooldownUntil: now + COOLDOWN_MS,
+      cooldownUntil: now + BLOCKED_COOLDOWN_MS,
+      reason: 'blocked',
     };
     dirty = true;
   }
@@ -231,7 +324,7 @@ async function callExtractPhase(
       body: JSON.stringify({
         url,
         phase,
-        skipIds: getSkipIds(circuitMap),
+        skipIds: phase === 'primary' ? [] : getSkipIds(circuitMap),
         prioritizeProviderIds: getPrioritizedIds(circuitMap),
         batchOffset,
         batchSize: BATCH_SIZE,
@@ -284,6 +377,8 @@ export async function orchestrateExtraction(
 
   let metadataOnlyCandidate: InspectedMedia | null = null;
   let lastErrorMessage = DEFAULT_ERROR_MESSAGE;
+  let lastDiagnosticCode: DiagnosticCode | undefined;
+  let lastCounts: ExtractionCounts | undefined;
 
   // Phase 1: Native direct extractor + official YouTube metadata preview if available
   try {
@@ -311,12 +406,18 @@ export async function orchestrateExtraction(
       }
     } else {
       if (primaryRes.status === 400) {
-        throw new Error(primaryRes.data.error || 'الرابط غير صالح.');
+        throw new ExtractionError(primaryRes.data.error || 'الرابط غير صالح.');
       }
       if (primaryRes.data.diagnosticCode === 'short_url_resolve_failed') {
-        throw new Error(DIAGNOSTIC_MESSAGES.short_url_resolve_failed);
+        throw new ExtractionError(
+          DIAGNOSTIC_MESSAGES.short_url_resolve_failed,
+          'short_url_resolve_failed',
+          primaryRes.data.counts
+        );
       }
+      if (primaryRes.data.counts) lastCounts = primaryRes.data.counts;
       if (primaryRes.data.diagnosticCode) {
+        lastDiagnosticCode = primaryRes.data.diagnosticCode;
         lastErrorMessage =
           primaryRes.data.error || DIAGNOSTIC_MESSAGES[primaryRes.data.diagnosticCode];
       } else if (primaryRes.data.error) {
@@ -325,9 +426,9 @@ export async function orchestrateExtraction(
     }
   } catch (err) {
     if (
-      err instanceof Error &&
-      (err.message.includes('الرابط غير صالح') ||
-        err.message.includes('الرابط المختصر'))
+      err instanceof ExtractionError &&
+      (err.diagnosticCode === 'short_url_resolve_failed' ||
+        err.message.includes('الرابط غير صالح'))
     ) {
       throw err;
     }
@@ -379,7 +480,9 @@ export async function orchestrateExtraction(
               blockedIds: res.data.blockedIds,
             });
           }
+          if (res.data.counts) lastCounts = res.data.counts;
           if (res.data.diagnosticCode) {
+            lastDiagnosticCode = res.data.diagnosticCode;
             lastErrorMessage =
               DIAGNOSTIC_MESSAGES[res.data.diagnosticCode] ||
               res.data.error ||
@@ -388,13 +491,17 @@ export async function orchestrateExtraction(
             lastErrorMessage = res.data.error;
           }
           if (res.data.diagnosticCode === 'private_or_unavailable') {
-            throw new Error(DIAGNOSTIC_MESSAGES.private_or_unavailable);
+            throw new ExtractionError(
+              DIAGNOSTIC_MESSAGES.private_or_unavailable,
+              'private_or_unavailable',
+              res.data.counts
+            );
           }
           if (!res.data.hasMoreInPhase || res.data.deadlineReached) break;
           offset = res.data.nextOffset ?? offset + BATCH_SIZE;
         }
       } catch (err) {
-        if (err instanceof Error && err.message === DIAGNOSTIC_MESSAGES.private_or_unavailable) {
+        if (err instanceof ExtractionError && err.diagnosticCode === 'private_or_unavailable') {
           throw err;
         }
         break;
@@ -447,7 +554,9 @@ export async function orchestrateExtraction(
               blockedIds: res.data.blockedIds,
             });
           }
+          if (res.data.counts) lastCounts = res.data.counts;
           if (res.data.diagnosticCode) {
+            lastDiagnosticCode = res.data.diagnosticCode;
             lastErrorMessage =
               DIAGNOSTIC_MESSAGES[res.data.diagnosticCode] ||
               res.data.error ||
@@ -468,5 +577,9 @@ export async function orchestrateExtraction(
     return metadataOnlyCandidate;
   }
 
-  throw new Error(lastErrorMessage || DEFAULT_ERROR_MESSAGE);
+  throw new ExtractionError(
+    lastErrorMessage || DEFAULT_ERROR_MESSAGE,
+    lastDiagnosticCode,
+    lastCounts
+  );
 }

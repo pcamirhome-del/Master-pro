@@ -1,5 +1,12 @@
-import { orchestrateExtraction } from './orchestrator';
+import {
+  ExtractionError,
+  orchestrateExtraction,
+  resetPlatformCircuit,
+  type DiagnosticCode,
+} from './orchestrator';
 import type { InspectedMedia, WebpageScanResult } from '../types/media';
+
+export { ExtractionError, resetPlatformCircuit, type DiagnosticCode };
 
 export async function extractMediaUrl(
   url: string,

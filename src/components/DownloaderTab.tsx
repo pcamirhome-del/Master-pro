@@ -19,7 +19,12 @@ import {
   RefreshCw,
   Smartphone,
 } from 'lucide-react';
-import { extractMediaUrl } from '../services/extractorApi';
+import {
+  ExtractionError,
+  extractMediaUrl,
+  resetPlatformCircuit,
+  type DiagnosticCode,
+} from '../services/extractorApi';
 import {
   formatBytes,
   formatDuration,
@@ -60,6 +65,8 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
   const [inspecting, setInspecting] = useState(false);
   const [inspectStatus, setInspectStatus] = useState('جاري جلب الجودات المتاحة...');
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspectDiagnosticCode, setInspectDiagnosticCode] =
+    useState<DiagnosticCode | null>(null);
   const [clipboardHint, setClipboardHint] = useState<string | null>(null);
   const [inspected, setInspected] = useState<InspectedMedia | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string>('');
@@ -102,6 +109,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     setInspecting(true);
     setInspectStatus('جاري جلب الجودات المتاحة...');
     setInspectError(null);
+    setInspectDiagnosticCode(null);
     setClipboardHint(null);
     setInspected(null);
     setThumbFailed(false);
@@ -135,9 +143,15 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
       setTrimEnabled(false);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
-      setInspectError(
-        err instanceof Error ? err.message : 'تعذر استخراج بيانات الرابط.'
-      );
+      if (err instanceof ExtractionError) {
+        setInspectDiagnosticCode(err.diagnosticCode ?? null);
+        setInspectError(err.message);
+      } else {
+        setInspectDiagnosticCode(null);
+        setInspectError(
+          err instanceof Error ? err.message : 'تعذر استخراج بيانات الرابط.'
+        );
+      }
     } finally {
       if (seq === requestSeqRef.current) {
         setInspecting(false);
@@ -455,15 +469,33 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
               </div>
             </div>
             {isValidHttpUrl(normalizePastedOrTypedUrl(urlInput)) && (
-              <button
-                type="button"
-                onClick={() => void runInspect(urlInput)}
-                disabled={inspecting}
-                className="min-h-[44px] px-4 rounded-xl border border-rose-400/45 bg-rose-500/20 text-rose-100 text-xs sm:text-sm font-bold hover:bg-rose-500/30 active:scale-[0.98] transition-all inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw className="w-4 h-4 shrink-0" />
-                <span>إعادة المحاولة</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {inspectDiagnosticCode === 'all_providers_blocked' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleaned = normalizePastedOrTypedUrl(urlInput);
+                      resetPlatformCircuit(cleaned);
+                      void runInspect(cleaned);
+                    }}
+                    disabled={inspecting}
+                    className="min-h-[44px] px-4 rounded-xl border border-amber-400/50 bg-amber-500/20 text-amber-100 text-xs sm:text-sm font-bold hover:bg-amber-500/30 active:scale-[0.98] transition-all inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-4 h-4 shrink-0" />
+                    <span>إعادة ضبط المسارات والمحاولة</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void runInspect(urlInput)}
+                    disabled={inspecting}
+                    className="min-h-[44px] px-4 rounded-xl border border-rose-400/45 bg-rose-500/20 text-rose-100 text-xs sm:text-sm font-bold hover:bg-rose-500/30 active:scale-[0.98] transition-all inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-4 h-4 shrink-0" />
+                    <span>إعادة المحاولة</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}

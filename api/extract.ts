@@ -122,6 +122,18 @@ function parsePhase(raw: unknown): ExtractionPhase {
   return 'primary';
 }
 
+function defaultCounts() {
+  return {
+    total: 0,
+    skippedByClient: 0,
+    http403: 0,
+    http429: 0,
+    challenge: 0,
+    parseFailed: 0,
+    timeout: 0,
+  };
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
@@ -171,6 +183,7 @@ export default async function handler(
         hasMoreInPhase: false,
         phase,
         diagnosticCode: 'short_url_resolve_failed',
+        counts: defaultCounts(),
       });
     }
     targetUrl = normalized.canonicalUrl;
@@ -200,7 +213,7 @@ export default async function handler(
   try {
     const outcome = await runOrchestratedExtraction(targetUrl, {
       phase,
-      skipIds,
+      skipIds: phase === 'primary' ? [] : skipIds,
       prioritizeProviderIds,
       batchOffset,
       batchSize,
@@ -277,6 +290,7 @@ export default async function handler(
       hasMoreInPhase: false,
       phase,
       diagnosticCode: 'no_media_links_parsed',
+      counts: { ...defaultCounts(), parseFailed: 1 },
     });
   }
 }
