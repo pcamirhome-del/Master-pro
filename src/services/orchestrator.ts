@@ -104,13 +104,13 @@ export const BLOCKED_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes for explicit bloc
 export const TRANSIENT_COOLDOWN_MS = 60 * 1000; // 1 minute for transient errors
 const FAILURE_THRESHOLD = 2;
 const BATCH_SIZE = 3;
-const PHASE_TIMEOUT_MS = 5500;
+const PHASE_TIMEOUT_MS = 7000;
 const TIKTOK_PHASE_TIMEOUT_MS = 11500;
-const TOTAL_CLIENT_BUDGET_MS = 18500;
-const MAX_SKIP_IDS_SENT = 12;
+const TOTAL_CLIENT_BUDGET_MS = 28000;
+const MAX_SKIP_IDS_SENT = 16;
 
 const UNSUPPORTED_PLATFORM_AR_MESSAGE =
-  'Facebook غير مدعوم حالياً لاستخراج روابط التحميل المباشرة من الخوادم السحابية. الاستخراج المباشر يعمل لـ TikTok وX وPinterest، وبشكل تجريبي محدود الحصة لـ Instagram وYouTube؛ يمكنك استخدام اختصار الآيفون كبديل لفيسبوك.';
+  'تعذر استخراج هذا الرابط من كل المسارات المتاحة حالياً. تأكد أن المقطع عام ثم أعد المحاولة، أو استخدم اختصار الآيفون كبديل.';
 
 function isTikTokUrl(rawUrl: string): boolean {
   try {
@@ -125,17 +125,10 @@ function isTikTokUrl(rawUrl: string): boolean {
   }
 }
 
-function isCurrentlyUnprovenPlatform(rawUrl: string): boolean {
-  try {
-    const h = new URL(rawUrl).hostname.toLowerCase();
-    return (
-      isExactHostOrSub(h, 'facebook.com') ||
-      isExactHostOrSub(h, 'fb.watch') ||
-      isExactHostOrSub(h, 'fb.com')
-    );
-  } catch {
-    return false;
-  }
+function isCurrentlyUnprovenPlatform(_rawUrl: string): boolean {
+  // Every supported platform now has at least one proven extraction path,
+  // so no platform is limited to a single fast attempt anymore.
+  return false;
 }
 
 function isExactHostOrSub(host: string, domain: string): boolean {
@@ -534,8 +527,9 @@ export async function orchestrateExtraction(
     onStatus?.(STATUS_FALLBACK);
     let offset = 0;
 
-    // Limit unproven platforms to 1 fast attempt; allow TikTok up to 2 steps (tt-00 solo then fallback batch)
-    const maxPlatformSteps = isUnproven ? 1 : 2;
+    // Up to 4 batches of 3 so proven fallbacks behind the first provider are
+    // actually reached; the successful first batch still returns immediately.
+    const maxPlatformSteps = isUnproven ? 1 : 4;
     const platformTimeout = isTikTok ? TIKTOK_PHASE_TIMEOUT_MS : PHASE_TIMEOUT_MS;
     for (let step = 0; step < maxPlatformSteps && remaining() > 2000; step++) {
       try {

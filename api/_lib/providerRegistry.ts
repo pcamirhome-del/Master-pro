@@ -15,7 +15,16 @@ export type ProviderStrategy =
   | 'loader_api'
   | 'fxtwitter_api'
   | 'pinterest_widget_api'
-  | 'socialtap_api';
+  | 'socialtap_api'
+  | 'cedds_fb_api'
+  | 'fbdowns_api'
+  | 'drummerduck_ig_api'
+  | 'oginstagram_api'
+  | 'ig_embed_api'
+  | 'nitter_api'
+  | 'pinclip_api'
+  | 'pintodownload_api'
+  | 'invidious_api';
 
 export interface ProviderEntry {
   /** Opaque internal identifier — never expose provider URL or brand name to UI. */
@@ -539,6 +548,17 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     strategy: 'html_form',
     urlFields: ['url'],
   },
+
+  // --- Proven external fallbacks added in v2.6.0 (tested 2026-12-27) ---
+  { id: 'fb-11', url: 'https://cedds-api.duckdns.org/', platforms: ['facebook'], latencyMs: 1200, strategy: 'cedds_fb_api' },
+  { id: 'fb-12', url: 'https://fbdowns.com/', platforms: ['facebook'], latencyMs: 800, strategy: 'fbdowns_api' },
+  { id: 'ig-09', url: 'https://download-instagram-video.drummerduck.com/', platforms: ['instagram'], latencyMs: 1000, strategy: 'drummerduck_ig_api' },
+  { id: 'ig-10', url: 'https://www.oginstagram.com/', platforms: ['instagram'], latencyMs: 500, strategy: 'oginstagram_api' },
+  { id: 'ig-11', url: 'https://www.instagram.com/', platforms: ['instagram'], latencyMs: 1000, strategy: 'ig_embed_api' },
+  { id: 'tw-11', url: 'https://xcopy.uk/', platforms: ['twitter'], latencyMs: 1500, strategy: 'nitter_api' },
+  { id: 'pi-11', url: 'https://pinclip.app/', platforms: ['pinterest'], latencyMs: 1500, strategy: 'pinclip_api' },
+  { id: 'pi-12', url: 'https://pintodownload.com/', platforms: ['pinterest'], latencyMs: 2200, strategy: 'pintodownload_api' },
+  { id: 'yt-08', url: 'https://api.invidious.io/', platforms: ['youtube'], latencyMs: 1800, strategy: 'invidious_api' },
 
   // --- Fallback-only (2 unique + 4 shared above = 6 total) ---
   {

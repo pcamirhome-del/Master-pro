@@ -384,7 +384,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
           <p className="mt-0.5 text-xs text-slate-300">
             الصق رابط تيك توك عام أو رابط وسائط مباشر (HTTPS) لاستخراج الجودات المتاحة.
             <span className="block mt-1 text-amber-300/90">
-              تنبيه شفافية: الاستخراج السحابي المباشر يعمل لـ TikTok وX وPinterest، وبشكل تجريبي محدود الحصة لـ Instagram وYouTube؛ Facebook غير مدعوم حالياً من السحابة ويمكن استخدام اختصار الآيفون كبديل.
+              تنبيه شفافية: الاستخراج السحابي المباشر يعمل لـ TikTok وX وPinterest وFacebook (الريلز العامة أساساً)، وبمسارات بديلة متعددة لـ Instagram، وبشكل تجريبي محدود الحصة لـ YouTube وقد تكون بعض جوداته من غير صوت ومُعلَّمة بذلك.
             </span>
           </p>
         </div>

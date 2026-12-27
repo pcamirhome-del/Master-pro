@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 
 export const MAX_URL_LENGTH = 2048;
 export const MAX_REQUEST_BODY_BYTES = 16 * 1024; // 16 KB
-export const MAX_SKIP_IDS = 12;
+export const MAX_SKIP_IDS = 16;
 
 export function isProductionRuntime(): boolean {
   return (

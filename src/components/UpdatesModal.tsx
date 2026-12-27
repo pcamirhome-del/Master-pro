@@ -35,8 +35,23 @@ interface ChangelogRelease {
 
 const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
-    version: '2.5.1',
+    version: '2.6.0',
     label: 'التحديث الحالي',
+    date: 'أحدث التعديلات',
+    entries: [
+      {
+        id: 'more-external-fallbacks-v260',
+        title: 'مسارات تحميل بديلة أكثر لكل منصة',
+        description:
+          'إضافة مسارات خارجية مختبرة جديدة: Facebook للريلز العامة، وبدائل إضافية لـ Instagram وX وPinterest، ومسار صوت/فيديو بديل لـ YouTube، مع تجربة البدائل تلقائياً عند فشل المسار الأول.',
+        icon: 'zap',
+        isNew: true,
+      },
+    ],
+  },
+  {
+    version: '2.5.1',
+    label: 'إصدار سابق',
     date: 'أحدث التعديلات',
     entries: [
       {

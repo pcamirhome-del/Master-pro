@@ -593,15 +593,15 @@ async function runTests() {
     return `sanitizedFormats=1/3, safeFilename=${f1}`;
   });
 
-  // Test 11: skipIds cap=12, trusted IP priority, prod Same-Origin CORS & stripped prod metadata
-  await test('Test 11: skipIds cap=12, trusted IP priority, prod CORS & stripped prod response', async () => {
+  // Test 11: skipIds cap=16, trusted IP priority, prod Same-Origin CORS & stripped prod metadata
+  await test('Test 11: skipIds cap=16, trusted IP priority, prod CORS & stripped prod response', async () => {
     const manyIds = [
       'tt-00', 'tt-01', 'tt-02', 'tt-03', 'tt-04', 'tt-05', 'tt-06', 'tt-07',
-      'tt-08', 'tt-09', 'fb-01', 'fb-02', 'fb-03', 'ig-01', 'bogus-id',
+      'tt-08', 'tt-09', 'fb-01', 'fb-02', 'fb-11', 'fb-12', 'ig-01', 'ig-09', 'ig-10', 'tw-11', 'pi-11', 'yt-08', 'bogus-id',
     ];
     const filtered = sanitizeIdList(manyIds, true);
     assert.equal(filtered.length, MAX_SKIP_IDS);
-    assert.equal(MAX_SKIP_IDS, 12);
+    assert.equal(MAX_SKIP_IDS, 16);
     assert.ok(!filtered.includes('bogus-id'));
 
     const ip = getTrustedClientIp({
@@ -800,6 +800,57 @@ async function runTests() {
       assert.equal(yt.ok, true, `yt ${JSON.stringify(yt)}`);
       assert.ok(fx.qualities >= 1 && pin.qualities >= 1 && ig.qualities >= 1 && yt.qualities >= 2);
       return `fx=${fx.qualities} pin=${pin.qualities} ig=${ig.qualities} yt=${yt.qualities} qualities`;
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+
+  // Test 13: v2.6.0 proven external fallbacks
+  await test('Test 13: v2.6.0 external fallback providers parse direct media', async () => {
+    const origFetch = globalThis.fetch;
+    const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+    const html = (body: string) => new Response(body, { status: 200, headers: { 'content-type': 'text/html' } });
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === 'string' ? input : input.toString();
+        if (u.includes('cedds-api.duckdns.org')) return json({ answer: { url: 'https://video-iad3-2.xx.fbcdn.net/v/a_720p.mp4', thumbnail: 'https://scontent.xx.fbcdn.net/t.jpg', title: 'reel' } });
+        if (u.includes('fbdowns.com')) return json({ video: [{ quality_label: 'High quality', height: 720, direct_url: 'https://video-lga3-3.xx.fbcdn.net/v/b_360p.mp4' }] });
+        if (u.includes('drummerduck.com')) return json({ ok: true, data: { text: 'Video by nasa', thumbnail: 'https://scontent.cdninstagram.com/t.jpg', media: [{ poster: 'https://scontent.cdninstagram.com/p.jpg', height: 1280, variants: [{ bitrate: 100, height: 1280, url: 'https://scontent.cdninstagram.com/low.mp4' }, { bitrate: 900, height: 1280, url: 'https://scontent.cdninstagram.com/high.mp4' }] }] } });
+        if (u.includes('oginstagram.com/reel/')) return html('<meta property="og:title" content="NASA (@nasa)"><meta property="og:video" content="https://www.oginstagram.com/offload/DggJ6HXJodo/1"><meta property="og:video:height" content="1280"><meta property="og:image" content="https://scontent.cdninstagram.com/i.jpg">');
+        if (u.includes('oginstagram.com/offload/')) return new Response('', { status: 302, headers: { location: 'https://scontent.cdninstagram.com/final.mp4' } });
+        if (u.includes('instagram.com/reel/') && u.includes('/embed/')) return html('{"video_url":"https:\\/\\/scontent.cdninstagram.com\\/embed.mp4","dimensions":{"height":1280,"width":720},"video_duration":13.7,"display_url":"https:\\/\\/scontent.cdninstagram.com\\/d.jpg"}');
+        if (u.includes('xcopy.uk')) return html('<meta property="og:description" content="post"><video poster="https://pbs.twimg.com/media/a.jpg" data-url="https://video.twimg.com/amplify_video/1/vid/avc1/1920x1080/a.mp4"></video><video data-url="https://video.twimg.com/tweet_video/reply.mp4"></video>');
+        if (u.includes('pinclip.app')) return json({ title: 'pin', videoUrl: 'https://v1.pinimg.com/videos/a_720w.mp4', videoWidth: 1080, videoHeight: 1920, thumbnail: 'https://i.pinimg.com/t.jpg' });
+        if (u.includes('pintodownload.com')) return html('<video src="https://v1.pinimg.com/videos/b_720w.mp4" poster="https://i.pinimg.com/p.jpg"></video>');
+        if (u.includes('api.invidious.io')) return json([['yt.example.com', { type: 'https', api: true, cors: true, uri: 'https://yt.example.com' }]]);
+        if (u.includes('yt.example.com/api/v1/videos/')) return json({ title: 'Me at the zoo', author: 'jawed', lengthSeconds: 19, formatStreams: [], videoThumbnails: [{ url: 'https://i.ytimg.com/vi/jNQXAC9IVRw/hq.jpg' }], adaptiveFormats: [
+          { itag: 140, type: 'audio/mp4', bitrate: 130000, container: 'm4a', size: '309288' },
+          { itag: 140, type: 'audio/mp4', bitrate: 130000, container: 'm4a', size: '309288' },
+          { itag: 134, type: 'video/mp4', height: 240, container: 'mp4', size: '322379' },
+        ] });
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+
+      const cases: Array<[string, string]> = [
+        ['fb-11', 'https://www.facebook.com/reel/2166091230582141/'],
+        ['fb-12', 'https://www.facebook.com/reel/2166091230582141/'],
+        ['ig-09', 'https://www.instagram.com/reel/DggJ6HXJodo/'],
+        ['ig-10', 'https://www.instagram.com/reel/DggJ6HXJodo/'],
+        ['ig-11', 'https://www.instagram.com/reel/DggJ6HXJodo/'],
+        ['tw-11', 'https://x.com/NASA/status/2102748685792596449'],
+        ['pi-11', 'https://www.pinterest.com/pin/950118852663821178/'],
+        ['pi-12', 'https://www.pinterest.com/pin/950118852663821178/'],
+        ['yt-08', 'https://www.youtube.com/watch?v=jNQXAC9IVRw'],
+      ];
+      const parts: string[] = [];
+      for (const [id, url] of cases) {
+        const r = await probeSingleProvider(id, url);
+        assert.equal(r.ok, true, `${id} ${JSON.stringify(r)}`);
+        assert.ok(r.directHttps, `${id} directHttps`);
+        parts.push(`${id}=${r.qualities}`);
+      }
+      return parts.join(' ');
     } finally {
       globalThis.fetch = origFetch;
     }

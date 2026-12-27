@@ -860,7 +860,7 @@ async function runCobaltProvider(
   } catch {
     return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
-  const blockReason = classifyBlockReason(response.status, rawText);
+  const blockReason = response.ok ? null : classifyBlockReason(response.status, rawText);
   if (blockReason) {
     return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
@@ -956,7 +956,7 @@ async function runLoaderProvider(
   } catch {
     return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
-  const blockReason = classifyBlockReason(response.status, text);
+  const blockReason = response.ok ? null : classifyBlockReason(response.status, text);
   if (blockReason) {
     return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
@@ -1267,7 +1267,7 @@ async function runTikWmProvider(
   } catch {
     return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
-  const blockReason = classifyBlockReason(response.status, text);
+  const blockReason = response.ok ? null : classifyBlockReason(response.status, text);
   if (blockReason) {
     return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
@@ -1394,17 +1394,24 @@ async function runTikWmProvider(
 const JSON_API_UA = 'MasterPro/1.0 (+https://master-pro-dusky.vercel.app)';
 const JSON_API_TIMEOUT_MS = 6500;
 // Providers proven to return direct media go first, ahead of legacy form sites.
-const PROVEN_PROVIDER_IDS = ['tw-10', 'pi-10', 'ig-08', 'yt-07', 'shared-03'];
+const PROVEN_PROVIDER_IDS = ['tw-10', 'tw-11', 'pi-10', 'pi-11', 'pi-12', 'ig-08', 'ig-09', 'ig-10', 'ig-11', 'yt-07', 'yt-08', 'fb-11', 'fb-12', 'shared-03'];
 
 async function fetchProviderJson(
   provider: ProviderEntry,
   endpoint: string,
   signal: AbortSignal,
-  extraHeaders: Record<string, string> = {}
+  extraHeaders: Record<string, string> = {},
+  postJsonBody?: unknown
 ): Promise<{ ok: true; data: unknown } | { ok: false; outcome: ProviderAttemptOutcome }> {
   const { response, finalUrl } = await safeFetch(endpoint, {
-    method: 'GET',
-    headers: { 'User-Agent': JSON_API_UA, Accept: 'application/json', ...extraHeaders },
+    method: postJsonBody === undefined ? 'GET' : 'POST',
+    headers: {
+      'User-Agent': JSON_API_UA,
+      Accept: 'application/json',
+      ...(postJsonBody === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...extraHeaders,
+    },
+    body: postJsonBody === undefined ? undefined : JSON.stringify(postJsonBody),
     signal,
   });
   if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
@@ -1416,7 +1423,7 @@ async function fetchProviderJson(
   } catch {
     return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' } };
   }
-  const blockReason = classifyBlockReason(response.status, rawText);
+  const blockReason = response.ok ? null : classifyBlockReason(response.status, rawText);
   if (blockReason) {
     return { ok: false, outcome: { id: provider.id, ok: false, blocked: true, reason: blockReason } };
   }
@@ -1689,6 +1696,304 @@ async function runSocialTapProvider(
   return { id: provider.id, ok: true, blocked: false, result: built };
 }
 
+async function fetchProviderText(
+  provider: ProviderEntry,
+  endpoint: string,
+  signal: AbortSignal,
+  postFormBody?: string
+): Promise<{ ok: true; text: string; finalUrl: string } | { ok: false; outcome: ProviderAttemptOutcome }> {
+  const { response, finalUrl } = await safeFetch(endpoint, {
+    method: postFormBody === undefined ? 'GET' : 'POST',
+    headers: {
+      'User-Agent': JSON_API_UA,
+      Accept: 'text/html,application/xhtml+xml',
+      ...(postFormBody === undefined
+        ? {}
+        : { 'Content-Type': 'application/x-www-form-urlencoded' }),
+    },
+    body: postFormBody,
+    signal,
+  });
+  if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' } };
+  }
+  let text = '';
+  try {
+    text = await readResponseTextLimited(response);
+  } catch {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' } };
+  }
+  const blockReason = response.ok ? null : classifyBlockReason(response.status, text);
+  if (blockReason) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: true, reason: blockReason } };
+  }
+  if (response.status === 401 || response.status === 429) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: true, reason: 'http429' } };
+  }
+  if (!response.ok) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' } };
+  }
+  return { ok: true, text, finalUrl };
+}
+
+function failOutcome(provider: ProviderEntry): ProviderAttemptOutcome {
+  return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+}
+
+async function runCeddsFbProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const fetched = await fetchProviderJson(provider, `https://cedds-api.duckdns.org/downloader/fbdl?url=${encodeURIComponent(targetUrl)}`, signal);
+  if (!fetched.ok) return fetched.outcome;
+  const answer = asRecord(asRecord(fetched.data).answer);
+  const url = await validatedCdnUrl(answer.url, ['fbcdn.net']);
+  if (!url) return failOutcome(provider);
+  const heightMatch = /(\d{3,4})p/.exec(url);
+  const built = toExtractedMediaResult({
+    title: asString(answer.title),
+    thumbnail: await validatedCdnUrl(answer.thumbnail, ['fbcdn.net']),
+    qualities: [{ label: 'جودة متاحة (MP4)', format: 'mp4', url, height: heightMatch ? Number(heightMatch[1]) : null, mode: 'video', size: null, hasAudio: true }],
+  }, targetUrl, platform);
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runFbDownsProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const fetched = await fetchProviderJson(provider, 'https://fbdowns.com/api/scrape', signal, {}, { url: targetUrl });
+  if (!fetched.ok) return fetched.outcome;
+  const qualities: ParsedQuality[] = [];
+  for (const itemRaw of asArray(asRecord(fetched.data).video)) {
+    const item = asRecord(itemRaw);
+    const url = await validatedCdnUrl(item.direct_url, ['fbcdn.net']);
+    if (!url) continue;
+    // Provider height label is unreliable; derive from the CDN tag when present.
+    const heightMatch = /(\d{3,4})p/.exec(url);
+    qualities.push({ label: 'جودة متاحة (MP4)', format: 'mp4', url, height: heightMatch ? Number(heightMatch[1]) : null, mode: 'video', size: null, hasAudio: true });
+  }
+  if (!qualities.length) return failOutcome(provider);
+  const built = toExtractedMediaResult({ title: null, thumbnail: null, qualities }, targetUrl, platform);
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runDrummerduckIgProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const fetched = await fetchProviderJson(provider, `https://download-instagram-video.drummerduck.com/api/extract?url=${encodeURIComponent(targetUrl)}`, signal);
+  if (!fetched.ok) return fetched.outcome;
+  const data = asRecord(asRecord(fetched.data).data);
+  const qualities: ParsedQuality[] = [];
+  let thumbnail: string | null = null;
+  for (const mediaRaw of asArray(data.media)) {
+    const media = asRecord(mediaRaw);
+    thumbnail = thumbnail ?? (await validatedCdnUrl(media.poster, ['cdninstagram.com', 'fbcdn.net']));
+    const variants = asArray(media.variants)
+      .map((v) => asRecord(v))
+      .sort((a, b) => (asNumber(b.bitrate) || 0) - (asNumber(a.bitrate) || 0));
+    for (const variant of variants) {
+      const url = await validatedCdnUrl(variant.url, ['cdninstagram.com', 'fbcdn.net']);
+      if (!url) continue;
+      const height = asNumber(variant.height) || asNumber(media.height);
+      qualities.push({ label: height ? `${height}p (MP4)` : 'جودة متاحة (MP4)', format: 'mp4', url, height, mode: 'video', size: asNumber(variant.size), hasAudio: true });
+    }
+  }
+  thumbnail = thumbnail ?? (await validatedCdnUrl(data.thumbnail, ['cdninstagram.com', 'fbcdn.net']));
+  if (!qualities.length) return failOutcome(provider);
+  const built = toExtractedMediaResult({ title: asString(data.text)?.slice(0, 140) || null, thumbnail, qualities }, targetUrl, platform);
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+function igShortcode(targetUrl: string): string | null {
+  return /\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{5,30})(?:[/?#]|$)/.exec(targetUrl)?.[1] || null;
+}
+
+async function runOgInstagramProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const code = igShortcode(targetUrl);
+  if (!code) return failOutcome(provider);
+  const fetched = await fetchProviderText(provider, `https://www.oginstagram.com/reel/${code}/`, signal);
+  if (!fetched.ok) return fetched.outcome;
+  const $ = cheerio.load(fetched.text);
+  const ogVideo = $('meta[property="og:video"]').attr('content') || $('meta[property="og:video:url"]').attr('content');
+  if (!ogVideo) return failOutcome(provider);
+  // Resolve the offload redirect server-side (HEAD only) so the browser gets
+  // the final CDN URL, whose CORS allows direct download.
+  let finalUrl = ogVideo;
+  try {
+    const resolved = await safeFetch(ogVideo, { method: 'HEAD', headers: { 'User-Agent': JSON_API_UA }, signal });
+    finalUrl = resolved.finalUrl;
+    await resolved.response.body?.cancel().catch(() => {});
+  } catch {
+    return failOutcome(provider);
+  }
+  const url = await validatedCdnUrl(finalUrl, ['cdninstagram.com', 'fbcdn.net']);
+  if (!url) return failOutcome(provider);
+  const height = Number($('meta[property="og:video:height"]').attr('content')) || null;
+  const built = toExtractedMediaResult({
+    title: $('meta[property="og:title"]').attr('content')?.slice(0, 140) || null,
+    thumbnail: await validatedCdnUrl($('meta[property="og:image"]').attr('content'), ['cdninstagram.com', 'fbcdn.net', 'oginstagram.com']),
+    qualities: [{ label: height ? `${height}p (MP4)` : 'جودة متاحة (MP4)', format: 'mp4', url, height, mode: 'video', size: null, hasAudio: true }],
+  }, targetUrl, platform);
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runIgEmbedProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const code = igShortcode(targetUrl);
+  if (!code) return failOutcome(provider);
+  const fetched = await fetchProviderText(provider, `https://www.instagram.com/reel/${code}/embed/`, signal);
+  if (!fetched.ok) return fetched.outcome;
+  // Embedded JSON is deeply escaped; unescape then pull the first video_url.
+  const unescaped = fetched.text.replace(/\\+\//g, '/').replace(/\\+"/g, '"').replace(/\\u0026/g, '&');
+  const match = /"video_url":"(https:\/\/[^"]+)"/.exec(unescaped);
+  if (!match) return failOutcome(provider);
+  const url = await validatedCdnUrl(match[1], ['cdninstagram.com', 'fbcdn.net']);
+  if (!url) return failOutcome(provider);
+  const dims = /"dimensions":\{"height":(\d+),"width":(\d+)\}/.exec(unescaped);
+  const thumbMatch = /"display_url":"(https:\/\/[^"]+)"/.exec(unescaped);
+  const built = toExtractedMediaResult({
+    title: null,
+    thumbnail: thumbMatch ? await validatedCdnUrl(thumbMatch[1], ['cdninstagram.com', 'fbcdn.net']) : null,
+    qualities: [{ label: dims ? `${dims[1]}p (MP4)` : 'جودة متاحة (MP4)', format: 'mp4', url, height: dims ? Number(dims[1]) : null, mode: 'video', size: null, hasAudio: true }],
+  }, targetUrl, platform);
+  const durationMatch = /"video_duration":([\d.]+)/.exec(unescaped);
+  if (durationMatch) built.duration = Math.round(Number(durationMatch[1]));
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runNitterProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const statusId = /\/status(?:es)?\/(\d{5,25})(?:[/?#]|$)/.exec(targetUrl)?.[1];
+  if (!statusId) return failOutcome(provider);
+  const fetched = await fetchProviderText(provider, `https://xcopy.uk/i/status/${statusId}`, signal);
+  if (!fetched.ok) return fetched.outcome;
+  const $ = cheerio.load(fetched.text);
+  // Only the main post's video element, never reply media further down.
+  const videoEl = $('video[data-url]').first();
+  const rawUrl = videoEl.attr('data-url');
+  if (!rawUrl) return failOutcome(provider);
+  const url = await validatedCdnUrl(rawUrl, ['video.twimg.com']);
+  if (!url) return failOutcome(provider);
+  const dims = /\/(\d{2,5})x(\d{2,5})\//.exec(url);
+  const built = toExtractedMediaResult({
+    title: $('meta[property="og:description"]').attr('content')?.slice(0, 140) || null,
+    thumbnail: await validatedCdnUrl(videoEl.attr('poster'), ['pbs.twimg.com']),
+    qualities: [{ label: dims ? `${dims[2]}p (MP4)` : 'جودة متاحة (MP4)', format: 'mp4', url, height: dims ? Number(dims[2]) : null, mode: 'video', size: null, hasAudio: true }],
+  }, targetUrl, platform);
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runPinClipProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const fetched = await fetchProviderJson(provider, 'https://pinclip.app/api/extract', signal, {}, { url: targetUrl });
+  if (!fetched.ok) return fetched.outcome;
+  const data = asRecord(fetched.data);
+  const url = await validatedCdnUrl(data.videoUrl, ['pinimg.com']);
+  if (!url) return failOutcome(provider);
+  const height = asNumber(data.videoHeight);
+  const built = toExtractedMediaResult({
+    title: asString(data.title)?.slice(0, 140) || null,
+    thumbnail: await validatedCdnUrl(data.thumbnail || data.imageUrl, ['pinimg.com']),
+    qualities: [{ label: height ? `${height}p (MP4)` : 'جودة متاحة (MP4)', format: 'mp4', url, height, mode: 'video', size: null, hasAudio: true }],
+  }, targetUrl, platform);
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runPintoDownloadProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const fetched = await fetchProviderText(provider, 'https://pintodownload.com/', signal, `pinterest_url=${encodeURIComponent(targetUrl)}`);
+  if (!fetched.ok) return fetched.outcome;
+  const $ = cheerio.load(fetched.text);
+  const rawUrl = $('video[src]').first().attr('src') || $('a[href$=".mp4"]').first().attr('href');
+  if (!rawUrl) return failOutcome(provider);
+  const url = await validatedCdnUrl(rawUrl, ['pinimg.com']);
+  if (!url) return failOutcome(provider);
+  const built = toExtractedMediaResult({
+    title: null,
+    thumbnail: await validatedCdnUrl($('video[poster]').first().attr('poster'), ['pinimg.com']),
+    qualities: [{ label: 'جودة متاحة (MP4)', format: 'mp4', url, height: null, mode: 'video', size: null, hasAudio: true }],
+  }, targetUrl, platform);
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runInvidiousProvider(provider: ProviderEntry, targetUrl: string, platform: SupportedPlatform, signal: AbortSignal): Promise<ProviderAttemptOutcome> {
+  const videoId = /(?:[?&]v=|\/shorts\/|\/live\/|youtu\.be\/)([A-Za-z0-9_-]{11})(?:[/?&#]|$)/.exec(targetUrl)?.[1];
+  if (!videoId) return failOutcome(provider);
+  // Discover a public instance with API + CORS enabled; never hardcode trust
+  // beyond the official instance list, and validate every URL via urlGuard.
+  const listFetched = await fetchProviderJson(provider, 'https://api.invidious.io/instances.json?sort_by=health', signal);
+  if (!listFetched.ok) return listFetched.outcome;
+  let instanceUri: string | null = null;
+  for (const entryRaw of asArray(listFetched.data)) {
+    const entry = asArray(entryRaw);
+    const info = asRecord(entry[1]);
+    if (info.type === 'https' && info.api === true && info.cors === true) {
+      const uri = asString(info.uri);
+      if (uri && uri.startsWith('https://')) { instanceUri = uri.replace(/\/$/, ''); break; }
+    }
+  }
+  if (!instanceUri) return failOutcome(provider);
+  const instanceHost = new URL(instanceUri).hostname;
+  const fetched = await fetchProviderJson(provider, `${instanceUri}/api/v1/videos/${videoId}`, signal);
+  if (!fetched.ok) return fetched.outcome;
+  const data = asRecord(fetched.data);
+  const qualities: ParsedQuality[] = [];
+  const seenItags = new Set<string>();
+  // Muxed streams first when present (rare), then adaptive audio/silent video
+  // served through the instance's latest_version proxy (CORS-open, tested).
+  for (const streamRaw of asArray(data.formatStreams)) {
+    const stream = asRecord(streamRaw);
+    const itag = asString(stream.itag) || String(stream.itag ?? '');
+    if (!itag || seenItags.has(itag)) continue;
+    seenItags.add(itag);
+    const height = asNumber(stream.height) || Number(/(\d{3,4})p/.exec(asString(stream.qualityLabel) || '')?.[1]) || null;
+    qualities.push({
+      label: `${height ? `${height}p` : 'جودة متاحة'} (MP4)`,
+      format: 'mp4',
+      url: `${instanceUri}/latest_version?id=${videoId}&itag=${encodeURIComponent(itag)}&local=true`,
+      height, mode: 'video', size: asNumber(stream.size), hasAudio: true,
+    });
+  }
+  const adaptive = asArray(data.adaptiveFormats).map((f) => asRecord(f));
+  const audios = adaptive.filter((f) => (asString(f.type) || '').startsWith('audio'));
+  const videos = adaptive.filter((f) => (asString(f.type) || '').startsWith('video'));
+  const bestAudio = audios.sort((a, b) => (asNumber(b.bitrate) || 0) - (asNumber(a.bitrate) || 0))[0];
+  if (bestAudio) {
+    const itag = String(bestAudio.itag ?? '');
+    if (itag && !seenItags.has(itag)) {
+      seenItags.add(itag);
+      qualities.push({
+        label: 'تحميل الصوت (M4A)', format: 'm4a',
+        url: `${instanceUri}/latest_version?id=${videoId}&itag=${encodeURIComponent(itag)}&local=true`,
+        height: null, mode: 'audio', size: asNumber(bestAudio.size),
+      });
+    }
+  }
+  const bestVideo = videos
+    .filter((f) => (asString(f.container) || 'mp4') === 'mp4')
+    .sort((a, b) => (asNumber(b.height) || 0) - (asNumber(a.height) || 0))[0];
+  if (bestVideo) {
+    const itag = String(bestVideo.itag ?? '');
+    const height = asNumber(bestVideo.height);
+    if (itag && !seenItags.has(itag)) {
+      seenItags.add(itag);
+      qualities.push({
+        label: `${height ? `${height}p` : 'جودة متاحة'} (MP4) — بدون صوت`, format: 'mp4',
+        url: `${instanceUri}/latest_version?id=${videoId}&itag=${encodeURIComponent(itag)}&local=true`,
+        height, mode: 'video', size: asNumber(bestVideo.size), hasAudio: false,
+      });
+    }
+  }
+  // Every delivered URL must stay on the discovered instance host.
+  const safeQualities: ParsedQuality[] = [];
+  for (const q of qualities) {
+    const valid = await validatedCdnUrl(q.url, [instanceHost]);
+    if (valid) safeQualities.push({ ...q, url: valid });
+  }
+  if (!safeQualities.length) return failOutcome(provider);
+  const thumbs = asArray(data.videoThumbnails).map((t) => asRecord(t));
+  const built = toExtractedMediaResult({
+    title: asString(data.title),
+    thumbnail: thumbs.length ? await validatedCdnUrl(thumbs[thumbs.length - 1].url, ['ytimg.com', 'ggpht.com', instanceHost]) : null,
+    qualities: safeQualities,
+  }, targetUrl, platform);
+  const lengthSeconds = asNumber(data.lengthSeconds);
+  if (lengthSeconds) built.duration = Math.round(lengthSeconds);
+  const author = asString(data.author);
+  if (author) built.uploader = author;
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+
 async function executeProviderAttempt(
   provider: ProviderEntry,
   targetUrl: string,
@@ -1704,9 +2009,7 @@ async function executeProviderAttempt(
       ? TIKWM_TIMEOUT_MS
       : provider.strategy === 'loader_api'
       ? LOADER_POLL_TIMEOUT_MS
-      : provider.strategy === 'fxtwitter_api' ||
-        provider.strategy === 'pinterest_widget_api' ||
-        provider.strategy === 'socialtap_api'
+      : provider.strategy !== 'form_ajax' && provider.strategy !== 'html_form'
       ? JSON_API_TIMEOUT_MS
       : PER_ADAPTER_TIMEOUT_MS;
   const boundedTimeout = Math.max(800, Math.min(providerCap, remainingGlobalMs));
@@ -1730,6 +2033,33 @@ async function executeProviderAttempt(
     }
     if (provider.strategy === 'socialtap_api') {
       return await runSocialTapProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'cedds_fb_api') {
+      return await runCeddsFbProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'fbdowns_api') {
+      return await runFbDownsProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'drummerduck_ig_api') {
+      return await runDrummerduckIgProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'oginstagram_api') {
+      return await runOgInstagramProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'ig_embed_api') {
+      return await runIgEmbedProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'nitter_api') {
+      return await runNitterProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'pinclip_api') {
+      return await runPinClipProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'pintodownload_api') {
+      return await runPintoDownloadProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'invidious_api') {
+      return await runInvidiousProvider(provider, targetUrl, platform, controller.signal);
     }
     return await runFormOrAjaxProvider(provider, targetUrl, platform, controller.signal);
   } catch (err) {
