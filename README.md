@@ -12,7 +12,7 @@
   - تعالج قص المقاطع بالثانية الدقيقة واستخراج الصوت على جهاز المستخدم عبر `ffmpeg.wasm` مع بديل `WebAudio / Byte-Range` دون استهلاك وقت تنفيذ الدوال الخادمية.
 - **نقاط النهاية الخادمية (`/api/` — Vercel Serverless Functions & Express)**:
   - `POST /api/extract`: استخراج سريع للجودات الحقيقية عبر واجهات Node.js مباشرة (YouTube Innertube وFacebook وTikTok وInstagram وX والمواقع المباشرة).
-  - `GET /api/download`: تمرير البث المباشر مع ترويسات `Content-Disposition` و`Content-Length` و`HTTP Range (206 Partial Content)` لدعم الإيقاف المؤقت والاستكمال وتجاوز قيود CORS.
+  - `GET /api/download`: معطّل عمداً (410) حتى لا تمر أي ملفات فيديو عبر Vercel؛ التحميل يتم مباشرة من CDN المصدر إلى متصفح المستخدم، فاستهلاك باندويث Vercel من الوسائط صفر.
   - `POST /api/scan`: فحص سريع لصفحات الويب واستخراج الفيديوهات والصور القابلة للتحميل مع دعم `share_target` في PWA.
 
 ---
