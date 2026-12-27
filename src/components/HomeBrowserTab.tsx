@@ -12,7 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { scanWebpageUrl } from '../services/extractorApi';
-import { formatBytes, isValidHttpUrl } from '../utils/formatters';
+import { formatBytes, isSafeHttpsUrl, isValidHttpUrl } from '../utils/formatters';
 import type { ScannedMediaAsset, WebpageScanResult } from '../types/media';
 import {
   FacebookIcon,
@@ -226,6 +226,7 @@ export const HomeBrowserTab: React.FC<HomeBrowserTabProps> = ({
                 type="text"
                 inputMode="url"
                 dir="ltr"
+                aria-label="رابط الفيديو السريع"
                 value={quickUrl}
                 onChange={(e) => setQuickUrl(e.target.value)}
                 onPaste={handleQuickInputPaste}
@@ -306,6 +307,7 @@ export const HomeBrowserTab: React.FC<HomeBrowserTabProps> = ({
             type="text"
             inputMode="url"
             dir="ltr"
+            aria-label="رابط الصفحة للفحص"
             value={scanInput}
             onChange={(e) => setScanInput(e.target.value)}
             placeholder="https://example.com/page"
@@ -343,6 +345,7 @@ export const HomeBrowserTab: React.FC<HomeBrowserTabProps> = ({
         {scanError && (
           <div
             role="alert"
+            aria-live="polite"
             className="flex items-start gap-2.5 rounded-xl border border-rose-500/45 bg-rose-950/45 p-3 text-xs sm:text-sm text-rose-100"
           >
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -369,7 +372,7 @@ export const HomeBrowserTab: React.FC<HomeBrowserTabProps> = ({
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="w-16 h-12 rounded-lg bg-slate-900 border border-sky-400/15 overflow-hidden flex items-center justify-center shrink-0">
-                      {item.kind === 'image' ? (
+                      {item.kind === 'image' && isSafeHttpsUrl(item.url) ? (
                         <img
                           key={item.url}
                           src={item.url}

@@ -1,4 +1,3 @@
-import { processMediaLocally } from './ffmpegEngine';
 import {
   appendChunk,
   deleteChunksForJob,
@@ -7,7 +6,12 @@ import {
   saveJob,
   saveLibraryItem,
 } from './storage';
+import { isSafeHttpsUrl } from '../utils/formatters';
 import type { DownloadJob, LibraryItem } from '../types/media';
+
+const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024; // 150 MB safety cap for in-browser Blob
+const MAX_FFMPEG_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB cap for WASM memory
+const MAX_FFMPEG_DURATION_SEC = 1800; // 30 minutes cap
 
 const activeControllers = new Map<string, AbortController>();
 
@@ -85,6 +89,10 @@ export async function startOrResumeDownload(
     const headers: Record<string, string> = {};
     if (downloadedBytes > 0) {
       headers['Range'] = `bytes=${downloadedBytes}-`;
+    }
+
+    if (!isSafeHttpsUrl(currentJob.directUrl)) {
+      throw new Error('رابط الوسائط غير آمن (يجب أن يبدأ بـ https:// فقط).');
     }
 
     let response: Response;
@@ -165,6 +173,12 @@ export async function startOrResumeDownload(
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
+          if (downloadedBytes + value.byteLength > MAX_DOWNLOAD_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error(
+              'حجم الملف أكبر من الحد الآمن للتخزين داخل المتصفح (150 ميجابايت). استخدم زر «تحميل مباشر من المصدر» لحفظه عبر المتصفح مباشرة.'
+            );
+          }
           pendingBuffers.push(value);
           pendingBytes += value.byteLength;
           downloadedBytes += value.byteLength;
@@ -230,6 +244,14 @@ export async function startOrResumeDownload(
         (currentJob.mode === 'audio' && !responseMime.includes('mpeg')));
 
     if (needsLocalProcessing) {
+      if (
+        fullBytes.byteLength > MAX_FFMPEG_SIZE_BYTES ||
+        currentJob.duration > MAX_FFMPEG_DURATION_SEC
+      ) {
+        throw new Error(
+          'الملف يتجاوز الحد الآمن للمعالجة المحلية (100 ميجابايت أو 30 دقيقة). يمكنك تحميله مباشرة دون قص أو تحويل.'
+        );
+      }
       currentJob = {
         ...currentJob,
         downloadedBytes,
@@ -241,6 +263,7 @@ export async function startOrResumeDownload(
       await saveJob(currentJob);
       callbacks.onJobUpdate(currentJob);
 
+      const { processMediaLocally } = await import('./ffmpegEngine');
       const processed = await processMediaLocally({
         blob: finalBlob,
         inputExt: responseMime.includes('mpeg') ? 'mp3' : currentJob.ext || 'mp4',

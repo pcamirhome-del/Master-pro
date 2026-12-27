@@ -11,7 +11,23 @@ import {
   parseYouTubeVideoId,
   type ExtractedMediaResult,
 } from './_lib/extractors.ts';
+import {
+  MAX_SKIP_IDS,
+  createInstanceRateLimiter,
+  enforceSameOriginCors,
+  isProductionRuntime,
+  sanitizeMediaResultForClient,
+  validateJsonPostRequest,
+} from './_lib/httpSecurity.ts';
+import { PROVIDER_REGISTRY } from './_lib/providerRegistry.ts';
 import { validatePublicHttpUrl } from './_lib/urlGuard.ts';
+
+const KNOWN_PROVIDER_IDS = new Set(PROVIDER_REGISTRY.map((p) => p.id));
+
+const isRateLimited = createInstanceRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 30,
+});
 
 interface YouTubeDataApiThumbnail {
   url?: string;
@@ -61,7 +77,7 @@ function pickBestThumbnail(
     thumbs?.default?.url,
   ];
   for (const url of ordered) {
-    if (url) return url;
+    if (url && url.startsWith('https://')) return url;
   }
   return videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null;
 }
@@ -110,11 +126,20 @@ async function fetchYouTubeOfficialMetadata(
   }
 }
 
-function sanitizeIdList(input: unknown): string[] {
+export function sanitizeIdList(
+  input: unknown,
+  knownOnly = false,
+  maxItems = MAX_SKIP_IDS
+): string[] {
   if (!Array.isArray(input)) return [];
-  return input
-    .filter((v): v is string => typeof v === 'string' && /^[a-z0-9-]{2,24}$/i.test(v))
-    .slice(0, 64);
+  const unique = new Set<string>();
+  for (const v of input) {
+    if (typeof v !== 'string' || !/^[a-z0-9-]{2,24}$/i.test(v)) continue;
+    if (knownOnly && !KNOWN_PROVIDER_IDS.has(v)) continue;
+    unique.add(v);
+    if (unique.size >= maxItems) break;
+  }
+  return Array.from(unique);
 }
 
 function parsePhase(raw: unknown): ExtractionPhase {
@@ -122,33 +147,91 @@ function parsePhase(raw: unknown): ExtractionPhase {
   return 'primary';
 }
 
-function defaultCounts() {
+function defaultCounts(phase: ExtractionPhase, elapsedMs = 0) {
   return {
     total: 0,
     skippedByClient: 0,
+    attempted: 0,
+    succeeded: 0,
     http403: 0,
     http429: 0,
     challenge: 0,
     parseFailed: 0,
     timeout: 0,
+    otherFailed: 0,
+    cancelled: 0,
+    deadlineReached: false,
+    elapsedMs,
+    phase,
+    notYetAttempted: 0,
   };
+}
+
+function formatSuccessPayloadForEnv(
+  raw: ExtractedMediaResult & {
+    succeededId?: string | null;
+    failedIds?: string[];
+    blockedIds?: string[];
+    counts?: unknown;
+    _meta?: unknown;
+  }
+) {
+  const sanitized = sanitizeMediaResultForClient(raw);
+  if (isProductionRuntime()) {
+    // Strip internal provider IDs, counts, and meta from production success payloads
+    const {
+      succeededId: _sid,
+      failedIds: _fid,
+      blockedIds: _bid,
+      counts: _counts,
+      _meta: _meta,
+      ...publicMedia
+    } = sanitized;
+    return publicMedia;
+  }
+  return sanitized;
+}
+
+function formatFailurePayloadForEnv(payload: Record<string, unknown>) {
+  if (isProductionRuntime()) {
+    return {
+      error:
+        typeof payload.error === 'string'
+          ? payload.error
+          : UNIFIED_EXTRACTION_FAILURE_MESSAGE,
+      nextOffset: typeof payload.nextOffset === 'number' ? payload.nextOffset : 0,
+      hasMoreInPhase: Boolean(payload.hasMoreInPhase),
+      phase: payload.phase || 'platform',
+      deadlineReached: Boolean(payload.deadlineReached),
+      diagnosticCode: payload.diagnosticCode || 'no_media_links_parsed',
+      ...(payload.skippedReason ? { skippedReason: payload.skippedReason } : {}),
+      counts: payload.counts,
+    };
+  }
+  return payload;
 }
 
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse
 ) {
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+  if (!enforceSameOriginCors(req, res)) return;
 
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
   }
 
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'الطريقة غير مدعومة. استخدم POST.' });
+  if (!validateJsonPostRequest(req, res)) return;
+
+  if (isRateLimited(req)) {
+    return res.status(429).json({
+      error: 'تم إرسال عدد كبير من الطلبات. يرجى الانتظار دقيقة ثم المحاولة مرة أخرى.',
+    });
   }
 
-  const rawUrl = req.body?.url;
+  const rawUrl = (req.body as { url: string }).url;
   const validUrl = await validatePublicHttpUrl(rawUrl);
   if (!validUrl) {
     return res.status(400).json({
@@ -158,11 +241,20 @@ export default async function handler(
 
   let targetUrl = validUrl.toString();
   const requestStartedAt = Date.now();
-  const phase = parsePhase(req.body?.phase);
-  const skipIds = sanitizeIdList(req.body?.skipIds ?? req.body?.excludeProviderIds);
-  const prioritizeProviderIds = sanitizeIdList(req.body?.prioritizeProviderIds);
-  const batchOffset = Math.max(0, Math.min(60, Number(req.body?.batchOffset) || 0));
-  const batchSize = Math.max(1, Math.min(3, Number(req.body?.batchSize) || 3));
+  const body = req.body as Record<string, unknown>;
+  const phase = parsePhase(body.phase);
+  const skipIds = sanitizeIdList(
+    body.skipIds ?? body.excludeProviderIds,
+    true,
+    MAX_SKIP_IDS
+  );
+  const prioritizeProviderIds = sanitizeIdList(
+    body.prioritizeProviderIds,
+    true,
+    MAX_SKIP_IDS
+  );
+  const batchOffset = Math.max(0, Math.min(20, Number(body.batchOffset) || 0));
+  const batchSize = Math.max(1, Math.min(3, Number(body.batchSize) || 3));
 
   const detectedPlatform = detectPlatformFromUrl(targetUrl);
   const isTikTok = detectedPlatform === 'tiktok';
@@ -174,17 +266,20 @@ export default async function handler(
   if (isTikTok) {
     const normalized = await normalizeTikTokUrl(targetUrl);
     if (!normalized.ok && normalized.wasShortUrl) {
-      return res.status(422).json({
-        error: 'تعذر فتح الرابط المختصر من تيك توك. يرجى نسخ الرابط الكامل والمحاولة مرة أخرى.',
-        succeededId: null,
-        failedIds: [],
-        blockedIds: [],
-        nextOffset: 0,
-        hasMoreInPhase: false,
-        phase,
-        diagnosticCode: 'short_url_resolve_failed',
-        counts: defaultCounts(),
-      });
+      return res.status(422).json(
+        formatFailurePayloadForEnv({
+          error:
+            'تعذر فتح الرابط المختصر من تيك توك. يرجى نسخ الرابط الكامل والمحاولة مرة أخرى.',
+          succeededId: null,
+          failedIds: [],
+          blockedIds: [],
+          nextOffset: 0,
+          hasMoreInPhase: false,
+          phase,
+          diagnosticCode: 'short_url_resolve_failed',
+          counts: defaultCounts(phase, Date.now() - requestStartedAt),
+        })
+      );
     }
     targetUrl = normalized.canonicalUrl;
     isTikTokPhotoPost = normalized.isPhotoPost;
@@ -195,13 +290,16 @@ export default async function handler(
   if (phase === 'primary' && isYouTube && youtubeApiKey) {
     const videoId = parseYouTubeVideoId(targetUrl);
     if (!videoId) {
-      return res.status(422).json({
-        error: 'لم يتم التعرف على معرّف فيديو يوتيوب في الرابط.',
-        succeededId: null,
-        failedIds: [],
-        blockedIds: [],
-        diagnosticCode: 'private_or_unavailable',
-      });
+      return res.status(422).json(
+        formatFailurePayloadForEnv({
+          error: 'لم يتم التعرف على معرّف فيديو يوتيوب في الرابط.',
+          succeededId: null,
+          failedIds: [],
+          blockedIds: [],
+          diagnosticCode: 'private_or_unavailable',
+          counts: defaultCounts(phase, Date.now() - requestStartedAt),
+        })
+      );
     }
     officialMeta = await fetchYouTubeOfficialMetadata(
       videoId,
@@ -233,64 +331,92 @@ export default async function handler(
             notice: null,
           }
         : outcome.payload;
-      return res.status(200).json(merged);
+      return res.status(200).json(formatSuccessPayloadForEnv(merged));
     }
 
     // Return lightweight official preview metadata on primary miss for YouTube
     if (officialMeta) {
-      return res.status(200).json({
-        ...officialMeta,
-        succeededId: 'yt-official-meta',
-        failedIds: outcome.payload.failedIds,
-        blockedIds: outcome.payload.blockedIds,
-        _meta: {
+      return res.status(200).json(
+        formatSuccessPayloadForEnv({
+          ...officialMeta,
           succeededId: 'yt-official-meta',
           failedIds: outcome.payload.failedIds,
           blockedIds: outcome.payload.blockedIds,
-          phase: 'primary',
-          latencyMs: Date.now() - requestStartedAt,
-        },
-      });
+        })
+      );
     }
 
     // For TikTok failures on final/fallback check, consult oEmbed to distinguish private/deleted posts
-    if (isTikTok && (phase === 'fallback' || (!outcome.payload.hasMoreInPhase && phase === 'platform'))) {
+    if (
+      isTikTok &&
+      (phase === 'fallback' ||
+        (!outcome.payload.hasMoreInPhase && phase === 'platform'))
+    ) {
       const oembed = await fetchTikTokOEmbed(targetUrl);
       if (oembed && !oembed.available) {
-        return res.status(422).json({
-          ...outcome.payload,
-          error: 'هذا المقطع من تيك توك خاص أو محذوف أو غير متاح للعامة.',
-          diagnosticCode: 'private_or_unavailable',
-        });
+        return res.status(422).json(
+          formatFailurePayloadForEnv({
+            ...outcome.payload,
+            error: 'هذا المقطع من تيك توك خاص أو محذوف أو غير متاح للعامة.',
+            diagnosticCode: 'private_or_unavailable',
+          })
+        );
       }
       if (isTikTokPhotoPost && !outcome.payload.deadlineReached) {
-        return res.status(422).json({
-          ...outcome.payload,
-          diagnosticCode: 'photo_post_unsupported',
-        });
+        return res.status(422).json(
+          formatFailurePayloadForEnv({
+            ...outcome.payload,
+            diagnosticCode: 'photo_post_unsupported',
+          })
+        );
       }
     }
 
-    return res.status(422).json(outcome.payload);
+    // Server-side opaque diagnostic log (zero URLs or provider names)
+    console.info(
+      '[extract]',
+      JSON.stringify({
+        phase: outcome.payload.phase,
+        diagnosticCode: outcome.payload.diagnosticCode,
+        skippedReason: outcome.payload.skippedReason,
+        counts: outcome.payload.counts,
+      })
+    );
+
+    return res
+      .status(422)
+      .json(
+        formatFailurePayloadForEnv(
+          outcome.payload as unknown as Record<string, unknown>
+        )
+      );
   } catch {
     if (officialMeta) {
-      return res.status(200).json({
-        ...officialMeta,
-        succeededId: 'yt-official-meta',
+      return res.status(200).json(
+        formatSuccessPayloadForEnv({
+          ...officialMeta,
+          succeededId: 'yt-official-meta',
+          failedIds: [],
+          blockedIds: [],
+        })
+      );
+    }
+    return res.status(422).json(
+      formatFailurePayloadForEnv({
+        error: UNIFIED_EXTRACTION_FAILURE_MESSAGE,
+        succeededId: null,
         failedIds: [],
         blockedIds: [],
-      });
-    }
-    return res.status(422).json({
-      error: UNIFIED_EXTRACTION_FAILURE_MESSAGE,
-      succeededId: null,
-      failedIds: [],
-      blockedIds: [],
-      nextOffset: batchOffset + batchSize,
-      hasMoreInPhase: false,
-      phase,
-      diagnosticCode: 'no_media_links_parsed',
-      counts: { ...defaultCounts(), parseFailed: 1 },
-    });
+        nextOffset: batchOffset + batchSize,
+        hasMoreInPhase: false,
+        phase,
+        diagnosticCode: 'no_media_links_parsed',
+        counts: {
+          ...defaultCounts(phase, Date.now() - requestStartedAt),
+          attempted: 1,
+          otherFailed: 1,
+        },
+      })
+    );
   }
 }

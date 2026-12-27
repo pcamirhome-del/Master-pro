@@ -1,9 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+const RELOAD_GUARD_KEY = 'mediasafe-sw-reload-guard-v1';
+const RELOAD_GUARD_WINDOW_MS = 30_000;
+
 export interface PWAUpdateState {
   hasUpdate: boolean;
   updating: boolean;
   applyUpdate: () => void;
+}
+
+function canTriggerReloadOnce(): boolean {
+  try {
+    const raw = window.sessionStorage.getItem(RELOAD_GUARD_KEY);
+    if (raw) {
+      const ts = Number(raw);
+      if (Number.isFinite(ts) && Date.now() - ts < RELOAD_GUARD_WINDOW_MS) {
+        return false;
+      }
+    }
+    window.sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now()));
+    return true;
+  } catch {
+    return true;
+  }
 }
 
 export function usePWAUpdate(): PWAUpdateState {
@@ -11,6 +30,7 @@ export function usePWAUpdate(): PWAUpdateState {
   const [updating, setUpdating] = useState(false);
   const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
   const reloadedRef = useRef(false);
+  const listenerRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!import.meta.env.PROD) return;
@@ -77,6 +97,13 @@ export function usePWAUpdate(): PWAUpdateState {
       cancelled = true;
       document.removeEventListener('visibilitychange', triggerUpdateCheck);
       if (cleanupUpdateFound) cleanupUpdateFound();
+      if (listenerRef.current) {
+        navigator.serviceWorker.removeEventListener(
+          'controllerchange',
+          listenerRef.current
+        );
+        listenerRef.current = null;
+      }
     };
   }, []);
 
@@ -98,9 +125,16 @@ export function usePWAUpdate(): PWAUpdateState {
         'controllerchange',
         onControllerChange
       );
-      window.location.reload();
+      listenerRef.current = null;
+      if (canTriggerReloadOnce()) {
+        window.location.reload();
+      } else {
+        setUpdating(false);
+        setHasUpdate(false);
+      }
     };
 
+    listenerRef.current = onControllerChange;
     navigator.serviceWorker.addEventListener(
       'controllerchange',
       onControllerChange

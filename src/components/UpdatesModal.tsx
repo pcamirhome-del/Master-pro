@@ -10,8 +10,13 @@ import {
   Zap,
 } from 'lucide-react';
 
-export const LATEST_CHANGELOG_VERSION = '2.4.0';
-export const CHANGELOG_STORAGE_KEY = 'mediasafe-seen-changelog-version';
+import {
+  APP_VERSION,
+  CHANGELOG_STORAGE_KEY,
+} from '../constants/version';
+
+export const LATEST_CHANGELOG_VERSION = APP_VERSION;
+export { CHANGELOG_STORAGE_KEY };
 
 interface ChangelogEntry {
   id: string;
@@ -30,9 +35,76 @@ interface ChangelogRelease {
 
 const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
-    version: '2.4.0',
+    version: '2.4.3',
     label: 'التحديث الحالي',
     date: 'أحدث التعديلات',
+    entries: [
+      {
+        id: 'tiktok-timeout-fix-v243',
+        title: 'إصلاح مهلة استخراج مقاطع تيك توك الأبطأ',
+        description:
+          'رفع مهلة المسار الأساسي المنفرد لتيك توك حتى لا تُلغى المقاطع العامة الصالحة قبل عودة الروابط المباشرة، مع دعم قراءة نماذج GET القياسية.',
+        icon: 'zap',
+        isNew: true,
+      },
+      {
+        id: 'honest-platform-status-v243',
+        title: 'حماية الحصة وتحديث حالة دعم المنصات بصدق',
+        description:
+          'تقليل المحاولات للمنصات غير المدعومة سحابياً حالياً (YouTube وFacebook وInstagram وX وPinterest) وعرض تنبيه عربي صريح مع إبقاء اختصار الآيفون متاحاً.',
+        icon: 'shield',
+        isNew: true,
+      },
+    ],
+  },
+  {
+    version: '2.4.2',
+    label: 'إصدار سابق',
+    date: 'تحديثات سابقة',
+    entries: [
+      {
+        id: 'security-hardening-v242',
+        title: 'تعزيز الأمان وحماية الروابط',
+        description:
+          'تشديد التحقق من نطاقات المنصات واشتراط روابط HTTPS فقط للوسائط والصور وترويسات حماية متقدمة مع فحص سلامة محرك المعالجة المحلي.',
+        icon: 'shield',
+        isNew: true,
+      },
+      {
+        id: 'lean-cache-v242',
+        title: 'تقليل حجم التحميل الأولي والكاش',
+        description:
+          'ضغط الحزمة الرئيسية وتقليص الكاش الأولي لهيكل التطبيق فقط مع تحميل التبويبات عند الحاجة وسقوف أمان لحجم الملفات داخل المتصفح.',
+        icon: 'zap',
+        isNew: true,
+      },
+    ],
+  },
+  {
+    version: '2.4.1',
+    label: 'تحديث سابق',
+    date: 'تحسينات التوافق',
+    entries: [
+      {
+        id: 'youtube-honest-notice',
+        title: 'توضيح صريح حول روابط يوتيوب',
+        description:
+          'إيقاف المحاولات التلقائية غير المجدية لروابط يوتيوب وعرض تنبيه واضح مباشرة لتوفير الوقت والاتصال.',
+        icon: 'shield',
+      },
+      {
+        id: 'faster-initial-load',
+        title: 'تحميل أسرع للتطبيق',
+        description:
+          'تقسيم الواجهة إلى حزم خفيفة تُحمَّل عند الحاجة فقط مع تقليل حجم الكاش الأولي وإظهار رقم الإصدار أسفل الشاشة.',
+        icon: 'zap',
+      },
+    ],
+  },
+  {
+    version: '2.4.0',
+    label: 'تحديث سابق',
+    date: 'استقرار الاستخراج',
     entries: [
       {
         id: 'tiktok-pipeline',
@@ -40,7 +112,6 @@ const CHANGELOG_RELEASES: ChangelogRelease[] = [
         description:
           'دعم فك الروابط المختصرة وتنظيف معاملات التتبع تلقائياً مع استخراج الفيديو والصوت بجودة أعلى وتمييز أوضح للمنشورات الخاصة أو غير المتاحة.',
         icon: 'sparkles',
-        isNew: true,
       },
       {
         id: 'smart-failover',
@@ -48,7 +119,6 @@ const CHANGELOG_RELEASES: ChangelogRelease[] = [
         description:
           'انتقال خفي وتلقائي بين المسارات البديلة مع سقف زمني ذكي وإيقاف مؤقت للمسارات المتعثرة لتسريع الفحص ومنع التعليق.',
         icon: 'zap',
-        isNew: true,
       },
     ],
   },

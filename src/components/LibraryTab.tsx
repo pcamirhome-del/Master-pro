@@ -10,6 +10,7 @@ import {
   formatArabicDate,
   formatBytes,
   formatDuration,
+  isSafeHttpsUrl,
   sanitizeFilename,
 } from '../utils/formatters';
 import type { LibraryItem } from '../types/media';
@@ -41,6 +42,10 @@ const MediaLibraryCard: React.FC<MediaCardProps> = ({
   const [objectUrl, setObjectUrl] = useState<string>('');
 
   useEffect(() => {
+    if (!(item.blob instanceof Blob)) {
+      setObjectUrl('');
+      return;
+    }
     const url = URL.createObjectURL(item.blob);
     setObjectUrl(url);
     return () => {
@@ -154,15 +159,22 @@ const MediaLibraryCard: React.FC<MediaCardProps> = ({
         ? 'تليجرام'
         : 'ماسنجر';
     const text = encodeURIComponent(item.title);
+    const safeSource = isSafeHttpsUrl(item.sourceUrl) ? item.sourceUrl : '';
     const deepLink =
       target === 'whatsapp'
         ? `whatsapp://send?text=${text}`
         : target === 'telegram'
-        ? `tg://msg_url?url=${encodeURIComponent(item.sourceUrl)}&text=${text}`
-        : `fb-messenger://share/?link=${encodeURIComponent(item.sourceUrl)}`;
+        ? safeSource
+          ? `tg://msg_url?url=${encodeURIComponent(safeSource)}&text=${text}`
+          : `tg://msg?text=${text}`
+        : safeSource
+        ? `fb-messenger://share/?link=${encodeURIComponent(safeSource)}`
+        : '';
 
     onNotify(`تم حفظ الملف لإرفاقه مباشرة داخل ${label}.`);
-    window.location.href = deepLink;
+    if (deepLink) {
+      window.location.href = deepLink;
+    }
   };
 
   return (

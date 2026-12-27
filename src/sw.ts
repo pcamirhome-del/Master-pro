@@ -49,8 +49,6 @@ const PRECACHE_URLS = Array.from(
   )
 );
 
-// Derive a deterministic cache name from the precache manifest entries
-// so every new build gets an isolated cache without wiping runtime caches.
 function computeManifestHash(items: Array<WbManifestEntry | string>): string {
   const signature = items
     .map((e) => (typeof e === 'string' ? e : `${e.url}:${e.revision || ''}`))
@@ -63,15 +61,17 @@ function computeManifestHash(items: Array<WbManifestEntry | string>): string {
 }
 
 const APP_CACHE_PREFIX = 'mediasafe-app-';
+const RUNTIME_CACHE_PREFIX = 'mediasafe-runtime-';
 const CURRENT_APP_CACHE = `${APP_CACHE_PREFIX}${computeManifestHash(RAW_MANIFEST)}`;
+const CURRENT_RUNTIME_CACHE = `${RUNTIME_CACHE_PREFIX}${computeManifestHash(RAW_MANIFEST)}`;
 const FFMPEG_CACHE = 'mediasafe-ffmpeg-v1';
 const THUMBNAILS_CACHE = 'mediasafe-thumbnails-v1';
 const FONTS_CACHE = 'mediasafe-fonts-v1';
+const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024; // 2 MB cap per cached image thumbnail
 
-const THUMBNAIL_HOST_RE =
-  /^(?:i\.ytimg\.com|yt3\.ggpht\.com|pbs\.twimg\.com|[^/]*tiktokcdn[^/]*\.com|[^/]*cdninstagram\.com|[^/]*fbcdn\.net|[^/]*fbsbx\.com)$/i;
 const FONT_HOST_RE = /^(?:fonts\.googleapis\.com|fonts\.gstatic\.com)$/i;
 const FFMPEG_CDN_HOST_RE = /^(?:cdn\.jsdelivr\.net|unpkg\.com)$/i;
+const VIDEO_OR_AUDIO_EXT_RE = /\.(?:mp4|webm|m4a|mp3|ogg|mov|m3u8|mpd|ts)(?:$|\?)/i;
 
 sw.addEventListener('install', (event) => {
   event.waitUntil(
@@ -92,7 +92,7 @@ sw.addEventListener('install', (event) => {
       );
 
       // Only activate immediately on first-ever install.
-      // On updates, remain in "waiting" until the user clicks "يوجد تحديث".
+      // On updates, remain waiting until user clicks "يوجد تحديث".
       if (!sw.registration.active) {
         await sw.skipWaiting();
       }
@@ -115,6 +115,7 @@ sw.addEventListener('activate', (event) => {
           .filter(
             (key) =>
               (key.startsWith(APP_CACHE_PREFIX) && key !== CURRENT_APP_CACHE) ||
+              (key.startsWith(RUNTIME_CACHE_PREFIX) && key !== CURRENT_RUNTIME_CACHE) ||
               key.startsWith('workbox-precache-')
           )
           .map((key) => caches.delete(key))
@@ -127,19 +128,30 @@ sw.addEventListener('activate', (event) => {
 async function cacheFirst(
   request: Request,
   cacheName: string,
-  cacheKeyOverride?: string
+  options?: {
+    cacheKeyOverride?: string;
+    requireImageContentType?: boolean;
+    maxBytes?: number;
+  }
 ): Promise<Response> {
+  const key = options?.cacheKeyOverride || request;
   try {
     const cache = await caches.open(cacheName);
-    const cached = await cache.match(cacheKeyOverride || request);
+    const cached = await cache.match(key);
     if (cached) {
       return cached;
     }
     const networkRes = await fetch(request);
     if (networkRes && networkRes.status === 200) {
-      cache.put(cacheKeyOverride || request, networkRes.clone()).catch(() => {
-        // Ignore iOS Safari Cache API quota exceeded errors silently
-      });
+      const ct = (networkRes.headers.get('content-type') || '').toLowerCase();
+      const cl = Number(networkRes.headers.get('content-length')) || 0;
+      const passesType = !options?.requireImageContentType || ct.startsWith('image/');
+      const passesSize = !options?.maxBytes || cl <= options.maxBytes;
+      if (passesType && passesSize) {
+        cache.put(key, networkRes.clone()).catch(() => {
+          // Ignore quota errors silently
+        });
+      }
     }
     return networkRes;
   } catch {
@@ -160,12 +172,19 @@ sw.addEventListener('fetch', (event) => {
 
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
 
-  // Never cache API responses or pass media proxies through SW
+  // Never cache /api/* responses
   if (url.origin === sw.location.origin && url.pathname.startsWith('/api/')) {
     return;
   }
 
-  // Navigation requests: Network-first (304 revalidation), offline fallback to cached /index.html
+  // Never cache external video/audio media streams or Range requests
+  if (req.headers.has('range')) return;
+  if (req.destination === 'video' || req.destination === 'audio') return;
+  if (url.origin !== sw.location.origin && VIDEO_OR_AUDIO_EXT_RE.test(url.pathname)) {
+    return;
+  }
+
+  // Navigation requests: Network-first, offline fallback to cached /index.html
   if (req.mode === 'navigate') {
     event.respondWith(
       (async () => {
@@ -192,28 +211,34 @@ sw.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache-First for FFmpeg WASM core loaded from external CDN after first use
+  // Cache-First for FFmpeg WASM core loaded from pinned external CDN after first use
   if (
+    url.protocol === 'https:' &&
     FFMPEG_CDN_HOST_RE.test(url.hostname) &&
-    url.pathname.includes('@ffmpeg/core')
+    url.pathname.includes('@ffmpeg/core@0.12.10/')
   ) {
     event.respondWith(cacheFirst(req, FFMPEG_CACHE));
     return;
   }
 
   // Cache-First for Google Fonts
-  if (FONT_HOST_RE.test(url.hostname)) {
+  if (url.protocol === 'https:' && FONT_HOST_RE.test(url.hostname)) {
     event.respondWith(cacheFirst(req, FONTS_CACHE));
     return;
   }
 
-  // Cache-First for social video thumbnails
-  if (THUMBNAIL_HOST_RE.test(url.hostname)) {
-    event.respondWith(cacheFirst(req, THUMBNAILS_CACHE));
+  // Runtime Cache-First strictly for external HTTPS IMAGE thumbnails (never videos/audio)
+  if (url.origin !== sw.location.origin && url.protocol === 'https:' && req.destination === 'image') {
+    event.respondWith(
+      cacheFirst(req, THUMBNAILS_CACHE, {
+        requireImageContentType: true,
+        maxBytes: MAX_THUMBNAIL_BYTES,
+      })
+    );
     return;
   }
 
-  // Cache-First for same-origin static assets (JS, CSS, fonts, icons, hashed /assets/*)
+  // Same-origin static assets (lazy tabs/modals runtime-cached on demand in CURRENT_RUNTIME_CACHE)
   if (
     url.origin === sw.location.origin &&
     !url.pathname.endsWith('/sw.js') &&
@@ -226,7 +251,12 @@ sw.addEventListener('fetch', (event) => {
         url.pathname
       );
     if (isStaticAsset) {
-      event.respondWith(cacheFirst(req, CURRENT_APP_CACHE, url.pathname));
+      const targetCache = PRECACHE_URLS.includes(url.pathname)
+        ? CURRENT_APP_CACHE
+        : CURRENT_RUNTIME_CACHE;
+      event.respondWith(
+        cacheFirst(req, targetCache, { cacheKeyOverride: url.pathname })
+      );
     }
   }
 });

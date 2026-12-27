@@ -40,11 +40,19 @@ export type DiagnosticCode =
 export interface ExtractionCounts {
   total: number;
   skippedByClient: number;
+  attempted: number;
+  succeeded: number;
   http403: number;
   http429: number;
   challenge: number;
   parseFailed: number;
   timeout: number;
+  otherFailed: number;
+  cancelled: number;
+  deadlineReached: boolean;
+  elapsedMs: number;
+  phase: ExtractionPhase;
+  notYetAttempted: number;
 }
 
 export class ExtractionError extends Error {
@@ -72,6 +80,7 @@ interface ExtractApiFailure {
   hasMoreInPhase?: boolean;
   deadlineReached?: boolean;
   diagnosticCode?: DiagnosticCode;
+  skippedReason?: 'client_cooldown';
   counts?: ExtractionCounts;
 }
 
@@ -90,13 +99,83 @@ const DIAGNOSTIC_MESSAGES: Record<DiagnosticCode, string> = {
     'تعذر العثور على روابط وسائط مباشرة قابلة للتحميل لهذا الرابط حالياً.',
 };
 
-const CIRCUIT_STORAGE_KEY = 'mediasafe-provider-cb-v1';
-const BLOCKED_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes for explicit block/rate-limit
-const TRANSIENT_COOLDOWN_MS = 60 * 1000; // 1 minute for transient errors
+export const CIRCUIT_STORAGE_KEY = 'mediasafe-provider-cb-v1';
+export const BLOCKED_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes for explicit block/rate-limit
+export const TRANSIENT_COOLDOWN_MS = 60 * 1000; // 1 minute for transient errors
 const FAILURE_THRESHOLD = 2;
 const BATCH_SIZE = 3;
-const PHASE_TIMEOUT_MS = 9500;
-const TOTAL_CLIENT_BUDGET_MS = 22000;
+const PHASE_TIMEOUT_MS = 5500;
+const TIKTOK_PHASE_TIMEOUT_MS = 11500;
+const TOTAL_CLIENT_BUDGET_MS = 18500;
+const MAX_SKIP_IDS_SENT = 12;
+
+const UNSUPPORTED_PLATFORM_AR_MESSAGE =
+  'هذه المنصة (Facebook / Instagram / X / Pinterest / YouTube) غير مدعومة حالياً لاستخراج روابط التحميل المباشرة من الخوادم السحابية. يدعم الاستخراج المباشر حالياً TikTok فقط؛ يمكنك استخدام اختصار الآيفون كبديل.';
+
+function isTikTokUrl(rawUrl: string): boolean {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      isExactHostOrSub(h, 'tiktok.com') ||
+      isExactHostOrSub(h, 'vm.tiktok.com') ||
+      isExactHostOrSub(h, 'vt.tiktok.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isCurrentlyUnprovenPlatform(rawUrl: string): boolean {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      isExactHostOrSub(h, 'facebook.com') ||
+      isExactHostOrSub(h, 'fb.watch') ||
+      isExactHostOrSub(h, 'fb.com') ||
+      isExactHostOrSub(h, 'instagram.com') ||
+      isExactHostOrSub(h, 'instagr.am') ||
+      isExactHostOrSub(h, 'twitter.com') ||
+      isExactHostOrSub(h, 'x.com') ||
+      isExactHostOrSub(h, 't.co') ||
+      isExactHostOrSub(h, 'pinterest.com') ||
+      isExactHostOrSub(h, 'pin.it') ||
+      isExactHostOrSub(h, 'youtube.com') ||
+      isExactHostOrSub(h, 'youtu.be')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isExactHostOrSub(host: string, domain: string): boolean {
+  const h = host.toLowerCase().replace(/\.$/, '');
+  const d = domain.toLowerCase();
+  return h === d || h.endsWith(`.${d}`);
+}
+
+function sanitizeMediaUrls(media: InspectedMedia): InspectedMedia {
+  const isHttps = (raw: string | null | undefined) => {
+    if (typeof raw !== 'string') return false;
+    try {
+      const u = new URL(raw);
+      return u.protocol === 'https:' && !u.username && !u.password;
+    } catch {
+      return false;
+    }
+  };
+  const safeFormats = Array.isArray(media.formats)
+    ? media.formats.filter((f) => isHttps(f?.directUrl))
+    : [];
+  const safeThumb = isHttps(media.thumbnail) ? media.thumbnail : null;
+  const safeEmbed =
+    isHttps(media.embedUrl) &&
+    /^https:\/\/(?:www\.)?youtube(?:-nocookie)?\.com\/embed\/[a-zA-Z0-9_-]{11}(?:[?#]|$)/i.test(
+      media.embedUrl || ''
+    )
+      ? media.embedUrl
+      : null;
+  return { ...media, thumbnail: safeThumb, embedUrl: safeEmbed, formats: safeFormats };
+}
 
 export const STATUS_INITIAL = 'جاري جلب الجودات المتاحة...';
 export const STATUS_FALLBACK = 'جاري المحاولة عبر مسار بديل...';
@@ -104,7 +183,7 @@ export const STATUS_FALLBACK = 'جاري المحاولة عبر مسار بدي
 const DEFAULT_ERROR_MESSAGE =
   'تعذر استخراج جودات التحميل لهذا الرابط حالياً بسبب خصوصية الفيديو أو قيود الحماية من السحابة. تأكد أن المقطع عام ثم اضغط «إعادة المحاولة».';
 
-function loadCircuitMap(): CircuitMap {
+export function loadCircuitMap(): CircuitMap {
   try {
     const raw = window.localStorage.getItem(CIRCUIT_STORAGE_KEY);
     if (!raw) return {};
@@ -160,33 +239,52 @@ function saveCircuitMap(map: CircuitMap): void {
   }
 }
 
-/** Returns opaque provider IDs currently in the Open state (within cooldown). */
-function getSkipIds(map: CircuitMap): string[] {
+/** Returns opaque provider IDs currently in the Open state (within cooldown), capped to MAX_SKIP_IDS_SENT. */
+export function getSkipIds(map: CircuitMap): string[] {
   const now = Date.now();
   return Object.entries(map)
-    .filter(([, rec]) => rec.state === 'open' && rec.cooldownUntil > now)
-    .map(([id]) => id);
+    .filter(([, rec]) => rec && rec.state === 'open' && rec.cooldownUntil > now)
+    .map(([id]) => id)
+    .slice(0, MAX_SKIP_IDS_SENT);
 }
 
 function getPlatformIdPrefixes(url: string): string[] {
   try {
     const h = new URL(url).hostname.toLowerCase();
-    if (h.includes('facebook.com') || h.includes('fb.watch') || h.includes('fb.com')) {
+    if (
+      isExactHostOrSub(h, 'facebook.com') ||
+      isExactHostOrSub(h, 'fb.watch') ||
+      isExactHostOrSub(h, 'fb.com')
+    ) {
       return ['fb-', 'shared-01', 'shared-02', 'fbk-'];
     }
-    if (h.includes('tiktok.com') || h.includes('vm.tiktok.com') || h.includes('vt.tiktok.com')) {
+    if (
+      isExactHostOrSub(h, 'tiktok.com') ||
+      isExactHostOrSub(h, 'vm.tiktok.com') ||
+      isExactHostOrSub(h, 'vt.tiktok.com')
+    ) {
       return ['tt-', 'shared-', 'fbk-'];
     }
-    if (h.includes('twitter.com') || h.includes('x.com') || h.includes('t.co')) {
+    if (
+      isExactHostOrSub(h, 'twitter.com') ||
+      isExactHostOrSub(h, 'x.com') ||
+      isExactHostOrSub(h, 't.co')
+    ) {
       return ['tw-', 'shared-', 'fbk-'];
     }
-    if (h.includes('instagram.com') || h.includes('instagr.am')) {
+    if (
+      isExactHostOrSub(h, 'instagram.com') ||
+      isExactHostOrSub(h, 'instagr.am')
+    ) {
       return ['ig-', 'shared-', 'fbk-'];
     }
-    if (h.includes('youtube.com') || h.includes('youtu.be')) {
+    if (isExactHostOrSub(h, 'youtube.com') || isExactHostOrSub(h, 'youtu.be')) {
       return ['yt-', 'shared-03', 'shared-04', 'fbk-'];
     }
-    if (h.includes('pinterest.') || h.includes('pin.it')) {
+    if (
+      isExactHostOrSub(h, 'pinterest.com') ||
+      isExactHostOrSub(h, 'pin.it')
+    ) {
       return ['pi-', 'shared-01', 'fbk-'];
     }
   } catch {
@@ -221,7 +319,7 @@ function getPrioritizedIds(map: CircuitMap): string[] {
     .map(([id]) => id);
 }
 
-function recordOutcome(
+export function recordOutcome(
   map: CircuitMap,
   opts: {
     succeededId?: string | null;
@@ -346,19 +444,21 @@ function detectIsWebOnly(url: string): boolean {
   try {
     const h = new URL(url).hostname.toLowerCase();
     return !(
-      h.includes('facebook.com') ||
-      h.includes('fb.watch') ||
-      h.includes('fb.com') ||
-      h.includes('tiktok.com') ||
-      h.includes('twitter.com') ||
-      h.includes('x.com') ||
-      h.includes('t.co') ||
-      h.includes('instagram.com') ||
-      h.includes('instagr.am') ||
-      h.includes('youtube.com') ||
-      h.includes('youtu.be') ||
-      h.includes('pinterest.') ||
-      h.includes('pin.it')
+      isExactHostOrSub(h, 'facebook.com') ||
+      isExactHostOrSub(h, 'fb.watch') ||
+      isExactHostOrSub(h, 'fb.com') ||
+      isExactHostOrSub(h, 'tiktok.com') ||
+      isExactHostOrSub(h, 'vm.tiktok.com') ||
+      isExactHostOrSub(h, 'vt.tiktok.com') ||
+      isExactHostOrSub(h, 'twitter.com') ||
+      isExactHostOrSub(h, 'x.com') ||
+      isExactHostOrSub(h, 't.co') ||
+      isExactHostOrSub(h, 'instagram.com') ||
+      isExactHostOrSub(h, 'instagr.am') ||
+      isExactHostOrSub(h, 'youtube.com') ||
+      isExactHostOrSub(h, 'youtu.be') ||
+      isExactHostOrSub(h, 'pinterest.com') ||
+      isExactHostOrSub(h, 'pin.it')
     );
   } catch {
     return true;
@@ -398,11 +498,12 @@ export async function orchestrateExtraction(
         latencyMs: _meta?.latencyMs,
       });
 
-      if (media.formats && media.formats.length > 0) {
-        return media;
+      const safeMedia = sanitizeMediaUrls(media);
+      if (safeMedia.formats && safeMedia.formats.length > 0) {
+        return safeMedia;
       }
-      if (media.metadataOnly || media.embedUrl) {
-        metadataOnlyCandidate = media;
+      if (safeMedia.metadataOnly || safeMedia.embedUrl) {
+        metadataOnlyCandidate = safeMedia;
       }
     } else {
       if (primaryRes.status === 400) {
@@ -434,20 +535,25 @@ export async function orchestrateExtraction(
     }
   }
 
-  // Phase 2: Platform-specific staggered racing (batches of up to 3 parallel providers)
+  // Phase 2: Platform-specific racing (TikTok tt-00 runs solo first with dedicated budget)
   const isWebOnly = detectIsWebOnly(url);
+  const isTikTok = isTikTokUrl(url);
+  const isUnproven = isCurrentlyUnprovenPlatform(url);
   if (!isWebOnly && remaining() > 2500) {
     onStatus?.(STATUS_FALLBACK);
     let offset = 0;
 
-    for (let step = 0; step < 4 && remaining() > 2000; step++) {
+    // Limit unproven platforms to 1 fast attempt; allow TikTok up to 2 steps (tt-00 solo then fallback batch)
+    const maxPlatformSteps = isUnproven ? 1 : 2;
+    const platformTimeout = isTikTok ? TIKTOK_PHASE_TIMEOUT_MS : PHASE_TIMEOUT_MS;
+    for (let step = 0; step < maxPlatformSteps && remaining() > 2000; step++) {
       try {
         const res = await callExtractPhase(
           url,
           'platform',
           circuitMap,
           offset,
-          Math.min(PHASE_TIMEOUT_MS, remaining())
+          Math.min(platformTimeout, remaining())
         );
 
         if (res.ok) {
@@ -458,19 +564,20 @@ export async function orchestrateExtraction(
             blockedIds: blockedIds ?? _meta?.blockedIds,
             latencyMs: _meta?.latencyMs,
           });
-          if (media.formats && media.formats.length > 0) {
+          const safeMedia = sanitizeMediaUrls(media);
+          if (safeMedia.formats && safeMedia.formats.length > 0) {
             return metadataOnlyCandidate
               ? {
-                  ...media,
-                  title: metadataOnlyCandidate.title || media.title,
-                  thumbnail: metadataOnlyCandidate.thumbnail || media.thumbnail,
-                  duration: metadataOnlyCandidate.duration || media.duration,
-                  uploader: metadataOnlyCandidate.uploader || media.uploader,
+                  ...safeMedia,
+                  title: metadataOnlyCandidate.title || safeMedia.title,
+                  thumbnail: metadataOnlyCandidate.thumbnail || safeMedia.thumbnail,
+                  duration: metadataOnlyCandidate.duration || safeMedia.duration,
+                  uploader: metadataOnlyCandidate.uploader || safeMedia.uploader,
                   embedUrl: metadataOnlyCandidate.embedUrl,
                   metadataOnly: false,
                   notice: null,
                 }
-              : media;
+              : safeMedia;
           }
         } else {
           // Do NOT penalize providers aborted solely due to global deadline
@@ -509,12 +616,12 @@ export async function orchestrateExtraction(
     }
   }
 
-  // Phase 3: Global fallback layer (only after platform layer fails)
-  if (remaining() > 2000) {
+  // Phase 3: Global fallback layer (skip for currently unproven platforms to protect Vercel quota)
+  if (!isUnproven && remaining() > 2000) {
     onStatus?.(STATUS_FALLBACK);
     let fbOffset = 0;
 
-    for (let step = 0; step < 2 && remaining() > 1800; step++) {
+    for (let step = 0; step < 1 && remaining() > 1800; step++) {
       try {
         const res = await callExtractPhase(
           url,
@@ -532,19 +639,20 @@ export async function orchestrateExtraction(
             blockedIds: blockedIds ?? _meta?.blockedIds,
             latencyMs: _meta?.latencyMs,
           });
-          if (media.formats && media.formats.length > 0) {
+          const safeMedia = sanitizeMediaUrls(media);
+          if (safeMedia.formats && safeMedia.formats.length > 0) {
             return metadataOnlyCandidate
               ? {
-                  ...media,
-                  title: metadataOnlyCandidate.title || media.title,
-                  thumbnail: metadataOnlyCandidate.thumbnail || media.thumbnail,
-                  duration: metadataOnlyCandidate.duration || media.duration,
-                  uploader: metadataOnlyCandidate.uploader || media.uploader,
+                  ...safeMedia,
+                  title: metadataOnlyCandidate.title || safeMedia.title,
+                  thumbnail: metadataOnlyCandidate.thumbnail || safeMedia.thumbnail,
+                  duration: metadataOnlyCandidate.duration || safeMedia.duration,
+                  uploader: metadataOnlyCandidate.uploader || safeMedia.uploader,
                   embedUrl: metadataOnlyCandidate.embedUrl,
                   metadataOnly: false,
                   notice: null,
                 }
-              : media;
+              : safeMedia;
           }
         } else {
           // Do NOT penalize providers aborted solely due to global deadline
@@ -578,7 +686,7 @@ export async function orchestrateExtraction(
   }
 
   throw new ExtractionError(
-    lastErrorMessage || DEFAULT_ERROR_MESSAGE,
+    isUnproven ? UNSUPPORTED_PLATFORM_AR_MESSAGE : lastErrorMessage || DEFAULT_ERROR_MESSAGE,
     lastDiagnosticCode,
     lastCounts
   );

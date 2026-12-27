@@ -13,8 +13,8 @@ const isProd = process.env.NODE_ENV === 'production';
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: '1mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+  app.use(express.json({ limit: '32kb' }));
+  app.use(express.urlencoded({ extended: true, limit: '32kb' }));
 
   const adapt =
     (
@@ -29,13 +29,10 @@ async function startServer() {
           req as unknown as VercelRequest,
           res as unknown as VercelResponse
         );
-      } catch (err) {
+      } catch {
         if (!res.headersSent) {
           res.status(500).json({
-            error:
-              err instanceof Error
-                ? err.message
-                : 'حدث خطأ داخلي غير متوقع في الخادم.',
+            error: 'حدث خطأ داخلي غير متوقع في الخادم.',
           });
         }
       }

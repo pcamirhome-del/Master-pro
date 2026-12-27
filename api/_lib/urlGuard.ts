@@ -7,19 +7,33 @@ const BLOCKED_HOSTS = new Set([
   'ip6-localhost',
   'ip6-loopback',
   'metadata.google.internal',
+  'metadata',
+  '0.0.0.0',
 ]);
+
+/** Strict exact-domain or subdomain match (blocks spoofing like evil-tiktok.com). */
+export function isExactHostOrSubdomain(hostname: string, domain: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.$/, '');
+  const d = domain.toLowerCase().replace(/^\.+|\.+$/g, '');
+  return h === d || h.endsWith(`.${d}`);
+}
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  // Documentation / test / benchmark reserved ranges
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
   if (a >= 224) return true;
   return false;
 }
@@ -32,9 +46,21 @@ function isPrivateIp(ip: string): boolean {
   if (net.isIPv6(normalized)) {
     if (normalized === '::1' || normalized === '::') return true;
     if (normalized.startsWith('::ffff:')) {
-      return isPrivateIpv4(normalized.slice(7));
+      const tail = normalized.slice(7);
+      if (net.isIPv4(tail)) return isPrivateIpv4(tail);
+      // Hex IPv4-mapped form e.g. ::ffff:7f00:1 or ::ffff:a9fe:a9fe
+      const hexParts = tail.split(':');
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+          return isPrivateIpv4(ipv4);
+        }
+      }
+      return true;
     }
-    if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(normalized)) {
+    if (/^(fc|fd|fe8|fe9|fea|feb|ff)/i.test(normalized)) {
       return true;
     }
     return false;
@@ -43,7 +69,7 @@ function isPrivateIp(ip: string): boolean {
 }
 
 export async function validatePublicHttpUrl(raw: unknown): Promise<URL | null> {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 4096) return null;
   let parsed: URL;
   try {
     parsed = new URL(raw.trim());
@@ -54,20 +80,25 @@ export async function validatePublicHttpUrl(raw: unknown): Promise<URL | null> {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return null;
   }
+  if (parsed.username || parsed.password) {
+    return null;
+  }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
   if (
     !host ||
     BLOCKED_HOSTS.has(host) ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
-    host.endsWith('.localhost')
+    host.endsWith('.localhost') ||
+    host.endsWith('.arpa')
   ) {
     return null;
   }
 
-  if (net.isIP(host)) {
-    return isPrivateIp(host) ? null : parsed;
+  const unbracketed = host.replace(/^\[|\]$/g, '');
+  if (net.isIP(unbracketed)) {
+    return isPrivateIp(unbracketed) ? null : parsed;
   }
 
   try {
@@ -82,6 +113,12 @@ export async function validatePublicHttpUrl(raw: unknown): Promise<URL | null> {
   } catch {
     return null;
   }
+}
+
+export async function validatePublicHttpsUrl(raw: unknown): Promise<URL | null> {
+  const valid = await validatePublicHttpUrl(raw);
+  if (!valid || valid.protocol !== 'https:') return null;
+  return valid;
 }
 
 export interface SafeFetchOptions {
@@ -107,7 +144,7 @@ const TIKTOK_CDN_SUFFIXES = [
 
 export function isAllowedTikTokCdnHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
-  return TIKTOK_CDN_SUFFIXES.some((s) => h === s || h.endsWith(`.${s}`));
+  return TIKTOK_CDN_SUFFIXES.some((s) => isExactHostOrSubdomain(h, s));
 }
 
 export function sanitizeCookieHeader(raw: string): string {
@@ -157,6 +194,7 @@ export async function safeFetch(
   options: SafeFetchOptions = {}
 ): Promise<{ response: Response; finalUrl: string; cookies: string }> {
   let currentUrl = initialUrl;
+  let initialOriginHost = '';
   const cookieJar = new Map<string, string>();
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -164,9 +202,16 @@ export async function safeFetch(
     if (!valid) {
       throw new Error('الرابط غير مسموح به أو يشير إلى عنوان داخلي غير صالح.');
     }
+    if (hop === 0) {
+      initialOriginHost = valid.hostname.toLowerCase();
+    }
 
     const reqHeaders = new Headers(init.headers || {});
-    if (options.forwardCookiesOnRedirect && cookieJar.size > 0) {
+    const isSameHost = valid.hostname.toLowerCase() === initialOriginHost;
+    if (!isSameHost) {
+      reqHeaders.delete('authorization');
+      reqHeaders.delete('cookie');
+    } else if (options.forwardCookiesOnRedirect && cookieJar.size > 0) {
       const serialized = Array.from(cookieJar.entries())
         .map(([k, v]) => `${k}=${v}`)
         .join('; ');
@@ -192,7 +237,13 @@ export async function safeFetch(
         return { response: res, finalUrl: valid.toString(), cookies };
       }
       await res.body?.cancel().catch(() => {});
-      currentUrl = new URL(location, valid).toString();
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, valid).toString();
+      } catch {
+        throw new Error('عنوان إعادة التوجيه غير صالح.');
+      }
+      currentUrl = nextUrl;
       continue;
     }
 
@@ -207,7 +258,7 @@ export async function safeFetch(
 
 export function sanitizeHeaderFilename(name: string, ext: string): string {
   const cleanName = name
-    .replace(/[\r\n"\\/<>:|?*]/g, '')
+    .replace(/[\r\n"\\/<>:|?*\x00-\x1f]/g, '')
     .replace(/\s+/g, '_')
     .slice(0, 72)
     .trim();
@@ -215,3 +266,42 @@ export function sanitizeHeaderFilename(name: string, ext: string): string {
   return `${cleanName || 'mediasafe'}.${cleanExt}`;
 }
 
+export const MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB cap
+
+/** Reads response body as UTF-8 text up to maxBytes, canceling the stream if exceeded. */
+export async function readResponseTextLimited(
+  response: Response,
+  maxBytes = MAX_PROVIDER_RESPONSE_BYTES
+): Promise<string> {
+  if (!response.body) {
+    const raw = await response.text().catch(() => '');
+    if (raw.length > maxBytes) {
+      throw new Error('response_too_large');
+    }
+    return raw;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let received = 0;
+  let result = '';
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('response_too_large');
+      }
+      result += decoder.decode(value, { stream: true });
+    }
+    result += decoder.decode();
+    return result;
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+}

@@ -29,6 +29,8 @@ import {
   formatBytes,
   formatDuration,
   formatSpeed,
+  isSafeHttpsUrl,
+  isSafeYouTubeEmbedUrl,
   isValidHttpUrl,
 } from '../utils/formatters';
 import type {
@@ -52,6 +54,23 @@ interface DownloaderTabProps {
   onCancelJob: (jobId: string) => void;
 }
 
+const DRAFT_URL_STORAGE_KEY = 'mediasafe-draft-url-v1';
+
+function isYouTubeUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtu.be' ||
+      host.endsWith('.youtu.be')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export const DownloaderTab: React.FC<DownloaderTabProps> = ({
   externalUrl,
   onClearExternalUrl,
@@ -61,13 +80,20 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
   onResumeJob,
   onCancelJob,
 }) => {
-  const [urlInput, setUrlInput] = useState('');
+  const [urlInput, setUrlInput] = useState(() => {
+    try {
+      return window.sessionStorage.getItem(DRAFT_URL_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [inspecting, setInspecting] = useState(false);
   const [inspectStatus, setInspectStatus] = useState('جاري جلب الجودات المتاحة...');
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [inspectDiagnosticCode, setInspectDiagnosticCode] =
     useState<DiagnosticCode | null>(null);
   const [clipboardHint, setClipboardHint] = useState<string | null>(null);
+  const [youtubeNoticeUrl, setYoutubeNoticeUrl] = useState<string | null>(null);
   const [inspected, setInspected] = useState<InspectedMedia | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string>('');
   const [thumbFailed, setThumbFailed] = useState(false);
@@ -96,11 +122,22 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     }
   };
 
-  const runInspect = async (targetUrl: string) => {
+  const runInspect = async (targetUrl: string, allowYouTubeManual = false) => {
     cancelDebounce();
     const cleaned = normalizePastedOrTypedUrl(targetUrl);
     if (!isValidHttpUrl(cleaned)) {
       setInspectError('يرجى إدخال رابط صحيح يبدأ بـ http:// أو https://');
+      return;
+    }
+
+    if (isYouTubeUrl(cleaned) && !allowYouTubeManual) {
+      lastInspectedUrlRef.current = cleaned;
+      setInspecting(false);
+      setInspectError(null);
+      setInspectDiagnosticCode(null);
+      setClipboardHint(null);
+      setInspected(null);
+      setYoutubeNoticeUrl(cleaned);
       return;
     }
 
@@ -111,6 +148,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     setInspectError(null);
     setInspectDiagnosticCode(null);
     setClipboardHint(null);
+    setYoutubeNoticeUrl(null);
     setInspected(null);
     setThumbFailed(false);
 
@@ -185,6 +223,18 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
   useEffect(() => {
     return () => cancelDebounce();
   }, []);
+
+  useEffect(() => {
+    try {
+      if (urlInput.trim()) {
+        window.sessionStorage.setItem(DRAFT_URL_STORAGE_KEY, urlInput);
+      } else {
+        window.sessionStorage.removeItem(DRAFT_URL_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors in restricted browsers
+    }
+  }, [urlInput]);
 
   // Trigger 1: Direct onClick handler calling navigator.clipboard.readText() immediately for iOS gesture compliance
   const handlePasteClick = () => {
@@ -302,6 +352,10 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
 
   const handleBeginDownload = () => {
     if (!inspected || !selectedFormat) return;
+    if (!isSafeHttpsUrl(selectedFormat.directUrl)) {
+      setInspectError('رابط هذه الجودة غير آمن (يجب أن يبدأ بـ https:// فقط).');
+      return;
+    }
     if (!trimValid) {
       setInspectError(
         'يجب أن تكون ثانية البداية أقل من ثانية النهاية وضمن مدة المقطع.'
@@ -328,8 +382,10 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
             استخراج الرابط واختيار الجودة
           </h2>
           <p className="mt-0.5 text-xs text-slate-300">
-            الصق رابط يوتيوب، فيسبوك، تيك توك، إنستجرام، X، أو أي رابط مباشر
-            لاستخراج الجودات الحقيقية تلقائياً.
+            الصق رابط تيك توك عام أو رابط وسائط مباشر (HTTPS) لاستخراج الجودات المتاحة.
+            <span className="block mt-1 text-amber-300/90">
+              تنبيه شفافية: الاستخراج السحابي المباشر يعمل حالياً لـ TikTok فقط؛ منصات YouTube وFacebook وInstagram وX وPinterest غير مدعومة حالياً من السحابة، ويمكن استخدام اختصار الآيفون كبديل.
+            </span>
           </p>
         </div>
 
@@ -345,12 +401,16 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
             type="text"
             inputMode="url"
             dir="ltr"
+            aria-label="رابط الفيديو"
             value={urlInput}
             onChange={(e) => {
               setUrlInput(e.target.value);
               if (!e.target.value.trim()) {
                 lastInspectedUrlRef.current = '';
                 setInspectError(null);
+                setYoutubeNoticeUrl(null);
+              } else if (!isYouTubeUrl(normalizePastedOrTypedUrl(e.target.value))) {
+                setYoutubeNoticeUrl(null);
               }
             }}
             onPaste={handleInputPaste}
@@ -456,6 +516,46 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
           </div>
         )}
 
+        {youtubeNoticeUrl && !inspecting && (
+          <div
+            role="status"
+            className="rounded-xl border border-amber-400/45 bg-amber-950/35 p-3.5 text-xs sm:text-sm text-amber-100 space-y-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <Info className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 leading-relaxed">
+                <div className="font-bold text-amber-200">
+                  تحميل يوتيوب غير مدعوم حالياً
+                </div>
+                <p>
+                  تحميل فيديو يوتيوب بصيغة MP4 غير متاح حالياً عبر الخوادم السحابية،
+                  ولذلك تم إيقاف المحاولات التلقائية لتجنب الانتظار والفشل المتكرر.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={youtubeNoticeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                referrerPolicy="no-referrer"
+                className="min-h-[44px] px-4 rounded-xl border border-sky-400/35 bg-sky-500/15 text-sky-200 text-xs sm:text-sm font-semibold hover:bg-sky-500/25 inline-flex items-center justify-center gap-2"
+              >
+                <ExternalLink className="w-4 h-4 shrink-0" />
+                <span>فتح الفيديو في يوتيوب</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => void runInspect(youtubeNoticeUrl, true)}
+                className="min-h-[44px] px-4 rounded-xl border border-amber-400/35 bg-amber-500/15 text-amber-100 text-xs sm:text-sm font-semibold hover:bg-amber-500/25 inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4 shrink-0" />
+                <span>تجربة جلب المعاينة يدوياً</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {inspectError && (
           <div
             role="alert"
@@ -550,7 +650,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
 
           {inspected.formats.length === 0 ? (
             <div className="space-y-3">
-              {inspected.embedUrl && (
+              {inspected.embedUrl && isSafeYouTubeEmbedUrl(inspected.embedUrl) && (
                 <div className="aspect-video w-full rounded-xl overflow-hidden border border-sky-400/25 bg-black">
                   <iframe
                     src={inspected.embedUrl}
@@ -623,6 +723,9 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
                             fmt.vcodec && fmt.vcodec !== 'none'
                               ? fmt.vcodec.split('.')[0]
                               : null,
+                            fmt.mode === 'video' && fmt.acodec === 'none'
+                              ? 'بدون صوت'
+                              : null,
                           ]
                             .filter(Boolean)
                             .join(' · ')}
@@ -637,6 +740,15 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
                 );
               })}
               </div>
+              {selectedFormat?.mode === 'video' && selectedFormat.acodec === 'none' && (
+                <p
+                  role="status"
+                  aria-live="polite"
+                  className="text-xs text-amber-200 bg-amber-950/35 border border-amber-400/35 rounded-xl px-3 py-2"
+                >
+                  تنبيه: هذه الجودة تحتوي على صورة فقط بدون صوت. اختر جودة أخرى أو حمل الصوت بشكل منفصل إن توفّر.
+                </p>
+              )}
             </div>
           )}
 
@@ -674,6 +786,9 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
                       className="w-5 h-5 accent-sky-400 cursor-pointer"
                     />
                   </label>
+                  <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                    ملاحظة: عند تفعيل القص أو تحويل الصوت يتم تحميل محرك المعالجة المحلي (~31 ميجابايت) لمرة واحدة فقط عند الطلب، ولا يُحمَّل عند فتح التطبيق.
+                  </p>
 
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-xs font-mono-tech text-sky-300">
@@ -887,7 +1002,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
                       <p className="text-xs text-rose-300 leading-relaxed">
                         {job.errorMessage}
                       </p>
-                      {job.status === 'error' && isValidHttpUrl(job.directUrl) && (
+                      {job.status === 'error' && isSafeHttpsUrl(job.directUrl) && (
                         <a
                           href={job.directUrl}
                           target="_blank"

@@ -1,5 +1,5 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
-import { fetchFile, toBlobURL } from '@ffmpeg/util';
+import { fetchFile } from '@ffmpeg/util';
 import type { MediaMode, TrimOptions } from '../types/media';
 
 const FFMPEG_CORE_CDNS = [
@@ -7,8 +7,60 @@ const FFMPEG_CORE_CDNS = [
   'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
 ];
 
+const MAX_FFMPEG_CORE_BYTES = 45 * 1024 * 1024;
+const MAX_FFMPEG_INPUT_BYTES = 100 * 1024 * 1024;
+const MAX_FFMPEG_DURATION_SEC = 1800;
+
 let ffmpegInstance: FFmpeg | null = null;
 let loadingPromise: Promise<FFmpeg> | null = null;
+
+function assertPinnedCdnUrl(url: string): void {
+  const parsed = new URL(url);
+  if (
+    parsed.protocol !== 'https:' ||
+    (parsed.hostname !== 'cdn.jsdelivr.net' && parsed.hostname !== 'unpkg.com') ||
+    !parsed.pathname.includes('@ffmpeg/core@0.12.10/')
+  ) {
+    throw new Error('مصدر محرك المعالجة غير موثوق.');
+  }
+}
+
+async function fetchVerifiedBlobUrl(
+  url: string,
+  expectedMime: string,
+  verifyWasmMagic: boolean
+): Promise<string> {
+  assertPinnedCdnUrl(url);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 30_000);
+  try {
+    const res = await fetch(url, { mode: 'cors', signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength <= 0 || buf.byteLength > MAX_FFMPEG_CORE_BYTES) {
+      throw new Error('حجم ملف محرك المعالجة غير متوقع.');
+    }
+    if (verifyWasmMagic) {
+      const header = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+      // Validate WebAssembly binary magic bytes: \0asm
+      if (
+        header.length < 4 ||
+        header[0] !== 0x00 ||
+        header[1] !== 0x61 ||
+        header[2] !== 0x73 ||
+        header[3] !== 0x6d
+      ) {
+        throw new Error('ملف محرك المعالجة (WASM) تالف أو غير صالح.');
+      }
+    }
+    const blob = new Blob([buf], { type: expectedMime });
+    return URL.createObjectURL(blob);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 async function getFFmpeg(): Promise<FFmpeg> {
   if (ffmpegInstance && ffmpegInstance.loaded) {
@@ -23,16 +75,25 @@ async function getFFmpeg(): Promise<FFmpeg> {
     let lastError: unknown = null;
 
     for (const baseURL of FFMPEG_CORE_CDNS) {
+      let coreURL = '';
+      let wasmURL = '';
       try {
-        const [coreURL, wasmURL] = await Promise.all([
-          toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
-          toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
+        [coreURL, wasmURL] = await Promise.all([
+          fetchVerifiedBlobUrl(`${baseURL}/ffmpeg-core.js`, 'text/javascript', false),
+          fetchVerifiedBlobUrl(
+            `${baseURL}/ffmpeg-core.wasm`,
+            'application/wasm',
+            true
+          ),
         ]);
         await ffmpeg.load({ coreURL, wasmURL });
         ffmpegInstance = ffmpeg;
         return ffmpeg;
       } catch (err) {
         lastError = err;
+      } finally {
+        if (coreURL) URL.revokeObjectURL(coreURL);
+        if (wasmURL) URL.revokeObjectURL(wasmURL);
       }
     }
 
@@ -150,10 +211,17 @@ export async function processMediaLocally({
   totalDuration = 0,
   onProgress,
 }: ProcessMediaParams): Promise<{ blob: Blob; ext: string; mimeType: string }> {
+  if (blob.size > MAX_FFMPEG_INPUT_BYTES || totalDuration > MAX_FFMPEG_DURATION_SEC) {
+    throw new Error(
+      'حجم أو مدة الملف تتجاوز الحد الآمن للمعالجة المحلية (100 ميجابايت أو 30 دقيقة).'
+    );
+  }
+
   try {
     const ffmpeg = await getFFmpeg();
     const jobTag = Math.random().toString(36).slice(2, 9);
-    const inName = `in_${jobTag}.${inputExt || 'mp4'}`;
+    const safeInExt = (inputExt || 'mp4').replace(/[^a-zA-Z0-9]/g, '') || 'mp4';
+    const inName = `in_${jobTag}.${safeInExt}`;
     const outExt = mode === 'audio' ? 'mp3' : 'mp4';
     const outName = `out_${jobTag}.${outExt}`;
 
@@ -213,7 +281,6 @@ export async function processMediaLocally({
       await ffmpeg.deleteFile(outName).catch(() => {});
     }
   } catch {
-    // Lightweight fallback for iOS WebAudio / range-slicing when WASM memory is constrained
     if (mode === 'audio') {
       return trimAudioWithWebAudio(blob, trim, onProgress);
     }

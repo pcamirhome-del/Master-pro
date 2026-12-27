@@ -70,7 +70,22 @@ export default defineConfig(() => {
         },
         injectManifest: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/*.wasm', '**/ffmpeg/**'],
+          globIgnores: [
+            '**/*.wasm',
+            '**/*.map',
+            '**/ffmpeg/**',
+            '**/ffmpegEngine-*.js',
+            '**/worker-*.js',
+            '**/DownloaderTab-*.js',
+            '**/HomeBrowserTab-*.js',
+            '**/LibraryTab-*.js',
+            '**/UpdatesModal-*.js',
+            '**/extractorApi-*.js',
+            '**/PlatformIcons-*.js',
+            '**/formatters-*.js',
+            '**/smartphone-*.js',
+            '**/trash-2-*.js',
+          ],
         },
         devOptions: {
           enabled: false,
@@ -96,6 +111,23 @@ export default defineConfig(() => {
     ],
     optimizeDeps: {
       exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
+    },
+    build: {
+      sourcemap: false,
+      minify: 'oxc' as const,
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('node_modules/idb')) {
+              return 'vendor-idb';
+            }
+            return undefined;
+          },
+        },
+      },
     },
     resolve: {
       alias: {

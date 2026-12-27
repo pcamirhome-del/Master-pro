@@ -40,17 +40,25 @@ export function formatDuration(seconds: number | null | undefined): string {
 }
 
 export function sanitizeFilename(name: string, ext: string): string {
-  const cleaned = name
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+  const safeInput = typeof name === 'string' ? name : '';
+  const cleaned = safeInput
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '')
+    .replace(/\.\.+/g, '_')
+    .replace(/^\.+/, '')
     .replace(/\s+/g, '_')
     .slice(0, 72)
     .trim();
+  const safeExt = (typeof ext === 'string' ? ext : '')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toLowerCase()
+    .slice(0, 8) || 'mp4';
   const base = cleaned || `mediasafe_${Date.now()}`;
-  return `${base}.${ext.replace(/^\./, '')}`;
+  return `${base}.${safeExt}`;
 }
 
 export function formatArabicDate(timestamp: number): string {
   try {
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return '';
     return new Intl.DateTimeFormat('ar-EG', {
       month: 'short',
       day: 'numeric',
@@ -63,10 +71,36 @@ export function formatArabicDate(timestamp: number): string {
 }
 
 export function isValidHttpUrl(value: string): boolean {
+  if (typeof value !== 'string' || !value.trim() || value.length > 4096) {
+    return false;
+  }
   try {
     const u = new URL(value.trim());
-    return u.protocol === 'http:' || u.protocol === 'https:';
+    return (
+      (u.protocol === 'http:' || u.protocol === 'https:') &&
+      !u.username &&
+      !u.password
+    );
   } catch {
     return false;
   }
+}
+
+export function isSafeHttpsUrl(value: string | null | undefined): boolean {
+  if (typeof value !== 'string' || !value.trim() || value.length > 4096) {
+    return false;
+  }
+  try {
+    const u = new URL(value.trim());
+    return u.protocol === 'https:' && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeYouTubeEmbedUrl(value: string | null | undefined): boolean {
+  if (!isSafeHttpsUrl(value)) return false;
+  return /^https:\/\/(?:www\.)?youtube(?:-nocookie)?\.com\/embed\/[a-zA-Z0-9_-]{11}(?:[?#]|$)/i.test(
+    String(value).trim()
+  );
 }

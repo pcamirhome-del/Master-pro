@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   DownloadCloud,
   FolderHeart,
@@ -10,15 +10,33 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { DownloaderTab } from './components/DownloaderTab';
-import { HomeBrowserTab } from './components/HomeBrowserTab';
-import { LibraryTab } from './components/LibraryTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import {
+  APP_VERSION,
   CHANGELOG_STORAGE_KEY,
-  LATEST_CHANGELOG_VERSION,
-  UpdatesModal,
-} from './components/UpdatesModal';
+} from './constants/version';
+
+const DownloaderTab = lazy(() =>
+  import('./components/DownloaderTab').then((m) => ({ default: m.DownloaderTab }))
+);
+const HomeBrowserTab = lazy(() =>
+  import('./components/HomeBrowserTab').then((m) => ({ default: m.HomeBrowserTab }))
+);
+const LibraryTab = lazy(() =>
+  import('./components/LibraryTab').then((m) => ({ default: m.LibraryTab }))
+);
+const UpdatesModal = lazy(() =>
+  import('./components/UpdatesModal').then((m) => ({ default: m.UpdatesModal }))
+);
+
+function TabFallback() {
+  return (
+    <div className="fluent-glass rounded-2xl p-8 flex items-center justify-center gap-2.5 text-sm text-sky-200">
+      <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" />
+      <span>جاري التحميل...</span>
+    </div>
+  );
+}
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 import {
@@ -71,9 +89,14 @@ export default function App() {
   const [externalInspectUrl, setExternalInspectUrl] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [showUpdatesModal, setShowUpdatesModal] = useState(false);
+  const [visitedTabs, setVisitedTabs] = useState<Record<TabId, boolean>>({
+    home: true,
+    download: false,
+    library: false,
+  });
   const [hasUnseenChangelog, setHasUnseenChangelog] = useState(() => {
     try {
-      return localStorage.getItem(CHANGELOG_STORAGE_KEY) !== LATEST_CHANGELOG_VERSION;
+      return localStorage.getItem(CHANGELOG_STORAGE_KEY) !== APP_VERSION;
     } catch {
       return true;
     }
@@ -83,7 +106,7 @@ export default function App() {
     setShowUpdatesModal(true);
     setHasUnseenChangelog(false);
     try {
-      localStorage.setItem(CHANGELOG_STORAGE_KEY, LATEST_CHANGELOG_VERSION);
+      localStorage.setItem(CHANGELOG_STORAGE_KEY, APP_VERSION);
     } catch {
       // Ignore storage quota/private mode errors
     }
@@ -118,6 +141,9 @@ export default function App() {
       if (cancelled) return;
       if (!sharedUrl) {
         setActiveTab(savedTab);
+        setVisitedTabs((prev) => ({ ...prev, [savedTab]: true }));
+      } else {
+        setVisitedTabs((prev) => ({ ...prev, download: true }));
       }
       setJobs(
         savedJobs.map((j) =>
@@ -171,6 +197,7 @@ export default function App() {
 
   const handleTabChange = (tab: TabId) => {
     setActiveTab(tab);
+    setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
     setPreference('activeTab', tab).catch(() => {});
   };
 
@@ -415,43 +442,59 @@ export default function App() {
           </div>
         )}
 
-        <div className={activeTab === 'home' ? 'block' : 'hidden'}>
-          <HomeBrowserTab
-            onDirectAssetDownload={handleDirectAssetDownload}
-            onOpenDirectUrl={(url) => {
-              setExternalInspectUrl(url);
-              handleTabChange('download');
-            }}
-          />
-        </div>
+        {visitedTabs.home && (
+          <div className={activeTab === 'home' ? 'block' : 'hidden'}>
+            <Suspense fallback={<TabFallback />}>
+              <HomeBrowserTab
+                onDirectAssetDownload={handleDirectAssetDownload}
+                onOpenDirectUrl={(url) => {
+                  setExternalInspectUrl(url);
+                  handleTabChange('download');
+                }}
+              />
+            </Suspense>
+          </div>
+        )}
 
-        <div className={activeTab === 'download' ? 'block' : 'hidden'}>
-          <DownloaderTab
-            externalUrl={externalInspectUrl}
-            onClearExternalUrl={() => setExternalInspectUrl('')}
-            jobs={jobs}
-            onStartDownload={handleStartFromDownloader}
-            onPauseJob={handlePauseJob}
-            onResumeJob={handleResumeJob}
-            onCancelJob={handleCancelJob}
-          />
-        </div>
+        {visitedTabs.download && (
+          <div className={activeTab === 'download' ? 'block' : 'hidden'}>
+            <Suspense fallback={<TabFallback />}>
+              <DownloaderTab
+                externalUrl={externalInspectUrl}
+                onClearExternalUrl={() => setExternalInspectUrl('')}
+                jobs={jobs}
+                onStartDownload={handleStartFromDownloader}
+                onPauseJob={handlePauseJob}
+                onResumeJob={handleResumeJob}
+                onCancelJob={handleCancelJob}
+              />
+            </Suspense>
+          </div>
+        )}
 
         {activeTab === 'library' && (
-          <LibraryTab
-            items={libraryItems}
-            onDeleteItem={handleDeleteLibraryItem}
-            onNotify={showToast}
-          />
+          <Suspense fallback={<TabFallback />}>
+            <LibraryTab
+              items={libraryItems}
+              onDeleteItem={handleDeleteLibraryItem}
+              onNotify={showToast}
+            />
+          </Suspense>
         )}
 
         <footer className="pt-6 pb-4 border-t border-sky-400/15 text-center text-xs text-slate-400 font-mono-tech">
-          Developed by Amir Lamay | Offline Media Engine
+          <span>Developed by Amir Lamay | Offline Media Engine</span>
+          <span className="mx-2 text-sky-400/50">·</span>
+          <span className="text-sky-300 font-semibold">v{APP_VERSION}</span>
         </footer>
       </main>
 
       {toastMessage && (
-        <div className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-4 right-4 sm:left-6 sm:right-auto sm:max-w-sm z-40 fluent-glass rounded-2xl p-3.5 border-sky-400/45 flex items-center justify-between gap-3">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-4 right-4 sm:left-6 sm:right-auto sm:max-w-sm z-40 fluent-glass rounded-2xl p-3.5 border-sky-400/45 flex items-center justify-between gap-3"
+        >
           <div className="flex items-center gap-2.5 min-w-0">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
             <span className="text-xs text-slate-100 leading-snug">
@@ -518,13 +561,17 @@ export default function App() {
           </button>
         </div>
       </nav>
-      <UpdatesModal
-        isOpen={showUpdatesModal}
-        onClose={() => setShowUpdatesModal(false)}
-        hasUpdate={hasUpdate}
-        updating={updating}
-        onApplyUpdate={applyUpdate}
-      />
+      {showUpdatesModal && (
+        <Suspense fallback={null}>
+          <UpdatesModal
+            isOpen={showUpdatesModal}
+            onClose={() => setShowUpdatesModal(false)}
+            hasUpdate={hasUpdate}
+            updating={updating}
+            onApplyUpdate={applyUpdate}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

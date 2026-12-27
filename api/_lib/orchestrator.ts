@@ -14,7 +14,16 @@ import {
   type ProviderEntry,
   type RegistryPlatform,
 } from './providerRegistry.ts';
-import { safeFetch, validatePublicHttpUrl } from './urlGuard.ts';
+import {
+  isExactHostOrSubdomain,
+  readResponseTextLimited,
+  safeFetch,
+  validatePublicHttpUrl,
+} from './urlGuard.ts';
+import {
+  sanitizeHttpsUrlOrNull,
+  sanitizeMediaResultForClient,
+} from './httpSecurity.ts';
 
 export type SupportedPlatform =
   | 'facebook'
@@ -40,12 +49,14 @@ export interface OrchestratorSuccessPayload extends ExtractedMediaResult {
   succeededId: string;
   failedIds: string[];
   blockedIds: string[];
+  counts?: ExtractionCounts;
   _meta: {
     succeededId: string;
     failedIds: string[];
     blockedIds: string[];
     phase: ExtractionPhase;
     latencyMs: number;
+    counts?: ExtractionCounts;
   };
 }
 
@@ -60,11 +71,19 @@ export type DiagnosticCode =
 export interface ExtractionCounts {
   total: number;
   skippedByClient: number;
+  attempted: number;
+  succeeded: number;
   http403: number;
   http429: number;
   challenge: number;
   parseFailed: number;
   timeout: number;
+  otherFailed: number;
+  cancelled: number;
+  deadlineReached: boolean;
+  elapsedMs: number;
+  phase: ExtractionPhase;
+  notYetAttempted: number;
 }
 
 export interface OrchestratorFailurePayload {
@@ -77,13 +96,14 @@ export interface OrchestratorFailurePayload {
   phase: ExtractionPhase;
   deadlineReached?: boolean;
   diagnosticCode?: DiagnosticCode;
+  skippedReason?: 'client_cooldown';
   counts?: ExtractionCounts;
 }
 
-const PER_ADAPTER_TIMEOUT_MS = 5500;
-const TIKWM_TIMEOUT_MS = 5000;
-const LOADER_POLL_TIMEOUT_MS = 4500;
-const GLOBAL_DEADLINE_MS = 21000;
+const PER_ADAPTER_TIMEOUT_MS = 3200;
+const TIKWM_TIMEOUT_MS = 9000;
+const LOADER_POLL_TIMEOUT_MS = 3000;
+const GLOBAL_DEADLINE_MS = 16000;
 const MAX_PARALLEL_BATCH_SIZE = 3;
 
 export const UNIFIED_EXTRACTION_FAILURE_MESSAGE =
@@ -114,22 +134,50 @@ const AD_OR_FOREIGN_REDIRECT_HOSTS = new Set([
 export function detectPlatformFromUrl(rawUrl: string): SupportedPlatform {
   try {
     const h = new URL(rawUrl).hostname.toLowerCase();
-    if (h.includes('facebook.com') || h.includes('fb.watch') || h.includes('fb.com')) {
+    if (
+      isExactHostOrSubdomain(h, 'facebook.com') ||
+      isExactHostOrSubdomain(h, 'fb.watch') ||
+      isExactHostOrSubdomain(h, 'fb.com')
+    ) {
       return 'facebook';
     }
-    if (h.includes('tiktok.com') || h.includes('vm.tiktok.com') || h.includes('vt.tiktok.com')) {
+    if (
+      isExactHostOrSubdomain(h, 'tiktok.com') ||
+      isExactHostOrSubdomain(h, 'vm.tiktok.com') ||
+      isExactHostOrSubdomain(h, 'vt.tiktok.com')
+    ) {
       return 'tiktok';
     }
-    if (h.includes('twitter.com') || h.includes('x.com') || h.includes('t.co')) {
+    if (
+      isExactHostOrSubdomain(h, 'twitter.com') ||
+      isExactHostOrSubdomain(h, 'x.com') ||
+      isExactHostOrSubdomain(h, 't.co')
+    ) {
       return 'twitter';
     }
-    if (h.includes('instagram.com') || h.includes('instagr.am')) {
+    if (
+      isExactHostOrSubdomain(h, 'instagram.com') ||
+      isExactHostOrSubdomain(h, 'instagr.am')
+    ) {
       return 'instagram';
     }
-    if (h.includes('youtube.com') || h.includes('youtu.be')) {
+    if (
+      isExactHostOrSubdomain(h, 'youtube.com') ||
+      isExactHostOrSubdomain(h, 'youtu.be')
+    ) {
       return 'youtube';
     }
-    if (h.includes('pinterest.') || h.includes('pin.it')) {
+    if (
+      isExactHostOrSubdomain(h, 'pinterest.com') ||
+      isExactHostOrSubdomain(h, 'pinterest.co.uk') ||
+      isExactHostOrSubdomain(h, 'pinterest.fr') ||
+      isExactHostOrSubdomain(h, 'pinterest.de') ||
+      isExactHostOrSubdomain(h, 'pinterest.es') ||
+      isExactHostOrSubdomain(h, 'pinterest.it') ||
+      isExactHostOrSubdomain(h, 'pinterest.ca') ||
+      isExactHostOrSubdomain(h, 'pinterest.jp') ||
+      isExactHostOrSubdomain(h, 'pin.it')
+    ) {
       return 'pinterest';
     }
   } catch {
@@ -158,9 +206,9 @@ function displayPlatformName(platform: SupportedPlatform): string {
 }
 
 type BlockReason = 'http403' | 'http429' | 'challenge';
-type ProviderFailureReason = BlockReason | 'parseFailed' | 'timeout';
+export type ProviderFailureReason = BlockReason | 'parseFailed' | 'timeout' | 'otherFailed';
 
-function classifyBlockReason(status: number, body: string): BlockReason | null {
+export function classifyBlockReason(status: number, body: string): BlockReason | null {
   if (status === 403) return 'http403';
   if (status === 429) return 'http429';
   if (!body) return null;
@@ -180,15 +228,29 @@ function classifyBlockReason(status: number, body: string): BlockReason | null {
   return null;
 }
 
-function emptyCounts(total = 0, skippedByClient = 0): ExtractionCounts {
+function emptyCounts(
+  phase: ExtractionPhase,
+  total = 0,
+  skippedByClient = 0,
+  elapsedMs = 0,
+  deadlineReached = false
+): ExtractionCounts {
   return {
     total,
     skippedByClient,
+    attempted: 0,
+    succeeded: 0,
     http403: 0,
     http429: 0,
     challenge: 0,
     parseFailed: 0,
     timeout: 0,
+    otherFailed: 0,
+    cancelled: 0,
+    deadlineReached,
+    elapsedMs,
+    phase,
+    notYetAttempted: Math.max(0, total - skippedByClient),
   };
 }
 
@@ -212,7 +274,8 @@ function isAdOrForeignHost(hostname: string): boolean {
 function isDirectMediaCandidateUrl(rawUrl: string, providerOriginHost: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
     const h = parsed.hostname.toLowerCase();
     const providerHost = providerOriginHost.toLowerCase().replace(/^www\./, '');
     // Allow dedicated media CDN paths from the adapter's own domain only if clearly /video/media/
@@ -246,7 +309,7 @@ function isDirectMediaCandidateUrl(rawUrl: string, providerOriginHost: string): 
   }
 }
 
-async function probeRemoteIsMedia(
+export async function probeRemoteIsMedia(
   url: string,
   timeoutMs = 2000
 ): Promise<'video' | 'audio' | 'image' | 'html' | 'unknown'> {
@@ -327,11 +390,10 @@ export async function normalizeTikTokUrl(rawUrl: string): Promise<NormalizedTikT
 
   const host = parsed.hostname.toLowerCase();
   const isShort =
-    host === 'vt.tiktok.com' ||
-    host === 'vm.tiktok.com' ||
-    host.endsWith('.vt.tiktok.com') ||
-    host.endsWith('.vm.tiktok.com') ||
-    (host.includes('tiktok.com') && /^\/t\/[A-Za-z0-9_-]+/i.test(parsed.pathname));
+    isExactHostOrSubdomain(host, 'vt.tiktok.com') ||
+    isExactHostOrSubdomain(host, 'vm.tiktok.com') ||
+    (isExactHostOrSubdomain(host, 'tiktok.com') &&
+      /^\/t\/[A-Za-z0-9_-]+/i.test(parsed.pathname));
 
   let resolvedUrl = rawUrl;
   if (isShort) {
@@ -350,7 +412,7 @@ export async function normalizeTikTokUrl(rawUrl: string): Promise<NormalizedTikT
         });
         await response.body?.cancel().catch(() => {});
         const fh = new URL(finalUrl).hostname.toLowerCase();
-        if (!isAdOrForeignHost(fh) && fh.includes('tiktok.com')) {
+        if (!isAdOrForeignHost(fh) && isExactHostOrSubdomain(fh, 'tiktok.com')) {
           if (/\/(?:video|photo)\/\d+/i.test(finalUrl) || finalUrl !== rawUrl) {
             expanded = finalUrl;
             break;
@@ -761,7 +823,10 @@ async function runCobaltProvider(
   platform: SupportedPlatform,
   signal: AbortSignal
 ): Promise<ProviderAttemptOutcome> {
-  const endpoint = process.env.COBALT_API_URL?.trim() || 'https://api.cobalt.tools/';
+  const endpoint = process.env.COBALT_API_URL?.trim();
+  if (!endpoint) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
+  }
   const validEndpoint = await validatePublicHttpUrl(endpoint);
   if (!validEndpoint) {
     return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
@@ -782,16 +847,21 @@ async function runCobaltProvider(
   });
 
   if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
-    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
 
-  const rawText = await response.text().catch(() => '');
+  let rawText = '';
+  try {
+    rawText = await readResponseTextLimited(response);
+  } catch {
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
+  }
   const blockReason = classifyBlockReason(response.status, rawText);
   if (blockReason) {
     return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
   if (!response.ok) {
-    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
 
   let data: {
@@ -838,7 +908,9 @@ async function runCobaltProvider(
     }
   }
 
-  if (!qualities.length) return { id: provider.id, ok: false, blocked: false };
+  if (!qualities.length) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
   return {
     id: provider.id,
     ok: true,
@@ -874,13 +946,18 @@ async function runLoaderProvider(
     signal,
   });
 
-  const text = await response.text().catch(() => '');
+  let text = '';
+  try {
+    text = await readResponseTextLimited(response);
+  } catch {
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
+  }
   const blockReason = classifyBlockReason(response.status, text);
   if (blockReason) {
     return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
   if (!response.ok) {
-    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
 
   let json: {
@@ -928,7 +1005,7 @@ async function runLoaderProvider(
     }
   }
 
-  return { id: provider.id, ok: false, blocked: false };
+  return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
 }
 
 async function runFormOrAjaxProvider(
@@ -957,16 +1034,21 @@ async function runFormOrAjaxProvider(
 
   // Reject foreign/ad redirects safely without misclassifying them as HTTP block/rate-limit
   if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
-    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
 
-  const landingHtml = await landingRes.text().catch(() => '');
+  let landingHtml = '';
+  try {
+    landingHtml = await readResponseTextLimited(landingRes);
+  } catch {
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
+  }
   const landingBlock = classifyBlockReason(landingRes.status, landingHtml);
   if (landingBlock) {
     return { id: provider.id, ok: false, blocked: true, reason: landingBlock };
   }
   if (!landingRes.ok) {
-    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
 
   const $ = cheerio.load(landingHtml);
@@ -1004,12 +1086,21 @@ async function runFormOrAjaxProvider(
     return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
-  const fieldName = provider.urlFields?.[0] || 'url';
+  const firstForm = $('form').first();
+  const detectedFormMethod = (firstForm.attr('method') || '').toUpperCase() === 'GET' ? 'GET' : 'POST';
+  const detectedUrlField =
+    firstForm
+      .find('input[type="url"], input[name="url"], input[name="URL"], input[name="video"], input[name="q"]')
+      .first()
+      .attr('name') || '';
+  const fieldName = detectedUrlField || provider.urlFields?.[0] || 'url';
   const csrfHeader = hiddenFields['csrf-token'] || hiddenFields['_token'];
   let blockReason: BlockReason | null = null;
   let sawTimeout = false;
+  let sawOtherHttp = false;
 
-  for (const actionUrl of actions) {
+  const boundedActions = Array.from(actions).slice(0, 2);
+  for (const actionUrl of boundedActions) {
     if (signal.aborted) {
       sawTimeout = true;
       break;
@@ -1027,8 +1118,16 @@ async function runFormOrAjaxProvider(
       ...(csrfHeader ? { 'X-CSRF-TOKEN': csrfHeader } : {}),
     };
 
-    let body: string;
-    if (isJsonApi) {
+    let fetchUrl = actionUrl;
+    let fetchMethod: 'GET' | 'POST' = !isJsonApi && detectedFormMethod === 'GET' ? 'GET' : 'POST';
+    let body: string | undefined;
+    if (fetchMethod === 'GET') {
+      const params = new URLSearchParams(hiddenFields);
+      params.set(fieldName, targetUrl);
+      fetchUrl = `${actionUrl}${actionUrl.includes('?') ? '&' : '?'}${params.toString()}`;
+      delete headers['Origin'];
+      delete headers['X-Requested-With'];
+    } else if (isJsonApi) {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify({ ...hiddenFields, [fieldName]: targetUrl });
     } else {
@@ -1039,12 +1138,12 @@ async function runFormOrAjaxProvider(
     }
 
     let postRes: Response | null = null;
-    let postFinalUrl = actionUrl;
+    let postFinalUrl = fetchUrl;
     try {
-      const fetched = await safeFetch(actionUrl, {
-        method: 'POST',
+      const fetched = await safeFetch(fetchUrl, {
+        method: fetchMethod,
         headers,
-        body,
+        ...(body !== undefined ? { body } : {}),
         signal,
       });
       postRes = fetched.response;
@@ -1059,13 +1158,21 @@ async function runFormOrAjaxProvider(
       continue;
     }
 
-    const rawBody = await postRes.text().catch(() => '');
+    let rawBody = '';
+    try {
+      rawBody = await readResponseTextLimited(postRes);
+    } catch {
+      continue;
+    }
     const postBlock = classifyBlockReason(postRes.status, rawBody);
     if (postBlock) {
       blockReason = blockReason || postBlock;
       continue;
     }
-    if (!postRes.ok) continue;
+    if (!postRes.ok) {
+      sawOtherHttp = true;
+      continue;
+    }
 
     // Never treat an untouched full HTML homepage redirect as extraction success
     const parsed = extractQualitiesFromPayload(rawBody, provider.url);
@@ -1099,7 +1206,7 @@ async function runFormOrAjaxProvider(
     id: provider.id,
     ok: false,
     blocked: false,
-    reason: sawTimeout ? 'timeout' : 'parseFailed',
+    reason: sawTimeout ? 'timeout' : sawOtherHttp ? 'otherFailed' : 'parseFailed',
   };
 }
 
@@ -1112,7 +1219,9 @@ async function resolveTikWmMediaUrl(raw?: string): Promise<string | null> {
     return null;
   }
   const valid = await validatePublicHttpUrl(abs);
-  if (!valid || isAdOrForeignHost(valid.hostname)) return null;
+  if (!valid || valid.protocol !== 'https:' || isAdOrForeignHost(valid.hostname)) {
+    return null;
+  }
   if (!isDirectMediaCandidateUrl(valid.toString(), 'www.tikwm.com')) {
     const probed = await probeRemoteIsMedia(valid.toString(), 1800);
     // Reject only confirmed HTML/foreign pages; tolerate CDNs that do not support HEAD
@@ -1120,7 +1229,7 @@ async function resolveTikWmMediaUrl(raw?: string): Promise<string | null> {
       return null;
     }
   }
-  return valid.toString();
+  return sanitizeHttpsUrlOrNull(valid.toString());
 }
 
 async function runTikWmProvider(
@@ -1145,16 +1254,21 @@ async function runTikWmProvider(
   });
 
   if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
-    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
 
-  const text = await response.text().catch(() => '');
+  let text = '';
+  try {
+    text = await readResponseTextLimited(response);
+  } catch {
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
+  }
   const blockReason = classifyBlockReason(response.status, text);
   if (blockReason) {
     return { id: provider.id, ok: false, blocked: true, reason: blockReason };
   }
   if (!response.ok) {
-    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+    return { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' };
   }
 
   let json: {
@@ -1243,7 +1357,7 @@ async function runTikWmProvider(
   }
 
   if (!qualities.length) {
-    return { id: provider.id, ok: false, blocked: false };
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
   }
 
   const thumb =
@@ -1303,13 +1417,26 @@ async function executeProviderAttempt(
       id: provider.id,
       ok: false,
       blocked: false,
-      reason: isAbortError(err, controller.signal) ? 'timeout' : 'parseFailed',
+      reason: isAbortError(err, controller.signal) ? 'timeout' : 'otherFailed',
     };
   } finally {
     clearTimeout(timer);
     parentSignal.removeEventListener('abort', onParentAbort);
   }
 }
+
+type BatchCounts = Pick<
+  ExtractionCounts,
+  | 'attempted'
+  | 'succeeded'
+  | 'http403'
+  | 'http429'
+  | 'challenge'
+  | 'parseFailed'
+  | 'timeout'
+  | 'otherFailed'
+  | 'cancelled'
+>;
 
 async function raceProviderBatch(
   batch: ProviderEntry[],
@@ -1321,10 +1448,7 @@ async function raceProviderBatch(
   winner: OrchestratorSuccessPayload | null;
   failedIds: string[];
   blockedIds: string[];
-  counts: Pick<
-    ExtractionCounts,
-    'http403' | 'http429' | 'challenge' | 'parseFailed' | 'timeout'
-  >;
+  counts: BatchCounts;
   deadlineReached: boolean;
 }> {
   const startedAt = Date.now();
@@ -1332,15 +1456,24 @@ async function raceProviderBatch(
   const batchController = new AbortController();
   const failedIds: string[] = [];
   const blockedIds: string[] = [];
-  const counts = {
+  const counts: BatchCounts = {
+    attempted: batch.length,
+    succeeded: 0,
     http403: 0,
     http429: 0,
     challenge: 0,
     parseFailed: 0,
     timeout: 0,
+    otherFailed: 0,
+    cancelled: 0,
   };
 
   if (batch.length === 0 || remainingGlobalMs < 800) {
+    if (remainingGlobalMs < 800 && batch.length > 0) {
+      counts.timeout = batch.length;
+    } else {
+      counts.attempted = 0;
+    }
     return {
       winner: null,
       failedIds,
@@ -1359,10 +1492,24 @@ async function raceProviderBatch(
       if (settled) return;
       settled = true;
       batchController.abort();
-      if (deadlineHit) {
-        counts.timeout += remaining;
+      if (deadlineHit || winner) {
+        const accounted =
+          counts.succeeded +
+          counts.http403 +
+          counts.http429 +
+          counts.challenge +
+          counts.parseFailed +
+          counts.timeout +
+          counts.otherFailed +
+          counts.cancelled;
+        const unaccounted = Math.max(0, counts.attempted - accounted);
+        if (deadlineHit) {
+          counts.timeout += unaccounted;
+        } else if (winner) {
+          // Track sibling requests cancelled after the first real media hit
+          counts.cancelled += unaccounted;
+        }
       }
-      // Do NOT blame providers aborted solely because the global deadline expired
       resolve({
         winner,
         failedIds: deadlineHit ? [] : failedIds,
@@ -1391,6 +1538,7 @@ async function raceProviderBatch(
           if (settled || deadlineHit) return;
           if (outcome.ok && outcome.result && outcome.result.formats.length > 0) {
             clearTimeout(deadlineTimer);
+            counts.succeeded += 1;
             const meta = {
               succeededId: outcome.id,
               failedIds,
@@ -1411,17 +1559,18 @@ async function raceProviderBatch(
             blockedIds.push(outcome.id);
             if (outcome.reason === 'http403') counts.http403 += 1;
             else if (outcome.reason === 'http429') counts.http429 += 1;
-            else if (outcome.reason === 'challenge') counts.challenge += 1;
+            else counts.challenge += 1;
           } else {
             failedIds.push(outcome.id);
             if (outcome.reason === 'timeout') counts.timeout += 1;
-            else counts.parseFailed += 1;
+            else if (outcome.reason === 'parseFailed') counts.parseFailed += 1;
+            else counts.otherFailed += 1;
           }
         })
         .catch(() => {
           if (!settled && !deadlineHit) {
             failedIds.push(provider.id);
-            counts.parseFailed += 1;
+            counts.otherFailed += 1;
           }
         })
         .finally(() => {
@@ -1448,6 +1597,56 @@ function orderWithPriority(
     if (ra !== rb) return ra - rb;
     return a.latencyMs - b.latencyMs;
   });
+}
+
+export async function probeSingleProvider(
+  providerId: string,
+  targetUrl: string,
+  timeoutMs = 5500
+): Promise<{
+  id: string;
+  ok: boolean;
+  blocked: boolean;
+  reason?: ProviderFailureReason;
+  latencyMs: number;
+  qualities: number;
+  directHttps: boolean;
+  mediaType: string;
+}> {
+  const provider = PROVIDER_REGISTRY.find((p) => p.id === providerId);
+  if (!provider) {
+    return {
+      id: providerId,
+      ok: false,
+      blocked: false,
+      reason: 'otherFailed',
+      latencyMs: 0,
+      qualities: 0,
+      directHttps: false,
+      mediaType: '-',
+    };
+  }
+  const startedAt = Date.now();
+  const platform = detectPlatformFromUrl(targetUrl);
+  const parent = new AbortController();
+  const outcome = await executeProviderAttempt(
+    provider,
+    targetUrl,
+    platform,
+    parent.signal,
+    timeoutMs
+  );
+  const first = outcome.result?.formats?.[0];
+  return {
+    id: provider.id,
+    ok: Boolean(outcome.ok && outcome.result && outcome.result.formats.length > 0),
+    blocked: outcome.blocked,
+    reason: outcome.reason,
+    latencyMs: Date.now() - startedAt,
+    qualities: outcome.result?.formats?.length || 0,
+    directHttps: Boolean(first?.directUrl?.startsWith('https://')),
+    mediaType: outcome.result?.mediaType || '-',
+  };
 }
 
 export async function runOrchestratedExtraction(
@@ -1481,7 +1680,7 @@ export async function runOrchestratedExtraction(
         phase,
         deadlineReached: true,
         diagnosticCode: 'deadline_reached',
-        counts: emptyCounts(0, 0),
+        counts: emptyCounts(phase, 0, 0, Date.now() - requestStart, true),
       },
     };
   }
@@ -1489,8 +1688,9 @@ export async function runOrchestratedExtraction(
   // Phase 1: Native direct extractor (zero external provider dependency)
   if (phase === 'primary') {
     const startedAt = Date.now();
-    const primaryBudget = Math.min(6500, globalDeadlineAt - startedAt);
+    const primaryBudget = Math.min(4000, globalDeadlineAt - startedAt);
     let primaryTimedOut = false;
+    let primaryThrew = false;
     try {
       const nativeResult = await Promise.race([
         extractMediaMetadata(targetUrl),
@@ -1502,29 +1702,43 @@ export async function runOrchestratedExtraction(
         ),
       ]);
       if (nativeResult && nativeResult.formats && nativeResult.formats.length > 0) {
-        return {
-          ok: true,
-          payload: {
-            ...nativeResult,
-            succeededId: 'native-direct',
+        const cleanNative = sanitizeMediaResultForClient(nativeResult);
+        if (cleanNative.formats.length > 0) {
+          const winCounts: ExtractionCounts = {
+            ...emptyCounts('primary', 1, 0, Date.now() - startedAt, false),
+            attempted: 1,
+            succeeded: 1,
+            notYetAttempted: 0,
+          };
+          return {
+            ok: true,
+            payload: {
+              ...cleanNative,
+              succeededId: 'native-direct',
             failedIds: [],
             blockedIds: [],
+            counts: winCounts,
             _meta: {
               succeededId: 'native-direct',
               failedIds: [],
               blockedIds: [],
               phase: 'primary',
               latencyMs: Date.now() - startedAt,
+              counts: winCounts,
             },
           },
         };
+        }
       }
     } catch {
-      // proceed smoothly to platform batch racing
+      if (!primaryTimedOut) primaryThrew = true;
     }
 
-    const primaryCounts = emptyCounts(1, 0);
+    const primaryCounts = emptyCounts('primary', 1, 0, Date.now() - startedAt, false);
+    primaryCounts.attempted = 1;
+    primaryCounts.notYetAttempted = 0;
     if (primaryTimedOut) primaryCounts.timeout = 1;
+    else if (primaryThrew) primaryCounts.otherFailed = 1;
     else primaryCounts.parseFailed = 1;
 
     return {
@@ -1560,7 +1774,16 @@ export async function runOrchestratedExtraction(
         )
       : [];
 
-    const slice = candidates.slice(batchOffset, batchOffset + batchSize);
+    // Fast solo path for TikTok: run tt-00 alone first so we don't waste failing sibling calls
+    const effectiveBatchSize =
+      platform === 'tiktok' &&
+      batchOffset === 0 &&
+      candidates[0]?.id === 'tt-00' &&
+      !excludeSet.has('tt-00')
+        ? 1
+        : batchSize;
+
+    const slice = candidates.slice(batchOffset, batchOffset + effectiveBatchSize);
     const raceResult = await raceProviderBatch(
       slice,
       targetUrl,
@@ -1568,22 +1791,44 @@ export async function runOrchestratedExtraction(
       'platform',
       globalDeadlineAt
     );
+    const notYetAttempted = Math.max(
+      0,
+      total - skippedByClient - raceResult.counts.attempted
+    );
+    const counts: ExtractionCounts = {
+      total,
+      skippedByClient,
+      ...raceResult.counts,
+      deadlineReached: false,
+      elapsedMs: Date.now() - requestStart,
+      phase: 'platform',
+      notYetAttempted,
+    };
+
     if (raceResult.winner) {
-      return { ok: true, payload: raceResult.winner };
+      const cleanWinner = sanitizeMediaResultForClient(raceResult.winner);
+      if (cleanWinner.formats.length > 0) {
+        return {
+          ok: true,
+          payload: {
+            ...cleanWinner,
+            counts,
+            _meta: { ...cleanWinner._meta, counts },
+          },
+        };
+      }
     }
 
     const nextOffset = batchOffset + slice.length;
     const deadlineReached =
       raceResult.deadlineReached || Date.now() >= globalDeadlineAt - 1000;
     const hasMoreInPhase = !deadlineReached && nextOffset < candidates.length;
-    const counts: ExtractionCounts = {
-      total,
-      skippedByClient,
-      ...raceResult.counts,
-    };
+    const allSkippedByClient = total > 0 && skippedByClient >= total;
+    counts.deadlineReached = deadlineReached;
+
     const diagnosticCode: DiagnosticCode = deadlineReached
       ? 'deadline_reached'
-      : total > 0 && skippedByClient >= total
+      : allSkippedByClient
       ? 'all_providers_blocked'
       : !hasMoreInPhase &&
         raceResult.blockedIds.length > 0 &&
@@ -1603,6 +1848,7 @@ export async function runOrchestratedExtraction(
         phase: 'platform',
         deadlineReached,
         diagnosticCode,
+        ...(allSkippedByClient ? { skippedReason: 'client_cooldown' as const } : {}),
         counts,
       },
     };
@@ -1626,22 +1872,44 @@ export async function runOrchestratedExtraction(
     'fallback',
     globalDeadlineAt
   );
+  const fbNotYetAttempted = Math.max(
+    0,
+    fbTotal - fbSkippedByClient - fbRace.counts.attempted
+  );
+  const fbCounts: ExtractionCounts = {
+    total: fbTotal,
+    skippedByClient: fbSkippedByClient,
+    ...fbRace.counts,
+    deadlineReached: false,
+    elapsedMs: Date.now() - requestStart,
+    phase: 'fallback',
+    notYetAttempted: fbNotYetAttempted,
+  };
+
   if (fbRace.winner) {
-    return { ok: true, payload: fbRace.winner };
+    const cleanWinner = sanitizeMediaResultForClient(fbRace.winner);
+    if (cleanWinner.formats.length > 0) {
+      return {
+        ok: true,
+        payload: {
+          ...cleanWinner,
+          counts: fbCounts,
+          _meta: { ...cleanWinner._meta, counts: fbCounts },
+        },
+      };
+    }
   }
 
   const nextOffset = batchOffset + fbSlice.length;
   const deadlineReached =
     fbRace.deadlineReached || Date.now() >= globalDeadlineAt - 1000;
   const hasMoreInPhase = !deadlineReached && nextOffset < fallbackCandidates.length;
-  const fbCounts: ExtractionCounts = {
-    total: fbTotal,
-    skippedByClient: fbSkippedByClient,
-    ...fbRace.counts,
-  };
+  const allSkippedByClient = fbTotal > 0 && fbSkippedByClient >= fbTotal;
+  fbCounts.deadlineReached = deadlineReached;
+
   const diagnosticCode: DiagnosticCode = deadlineReached
     ? 'deadline_reached'
-    : fbTotal > 0 && fbSkippedByClient >= fbTotal
+    : allSkippedByClient
     ? 'all_providers_blocked'
     : !hasMoreInPhase &&
       fbRace.blockedIds.length > 0 &&
@@ -1661,6 +1929,7 @@ export async function runOrchestratedExtraction(
       phase: 'fallback',
       deadlineReached,
       diagnosticCode,
+      ...(allSkippedByClient ? { skippedReason: 'client_cooldown' as const } : {}),
       counts: fbCounts,
     },
   };

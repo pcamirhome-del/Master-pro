@@ -1,5 +1,9 @@
 import * as cheerio from 'cheerio';
-import { safeFetch } from './urlGuard.ts';
+import {
+  isExactHostOrSubdomain,
+  readResponseTextLimited,
+  safeFetch,
+} from './urlGuard.ts';
 
 export type ExtractedMode = 'video' | 'audio' | 'image';
 export type ClientUaHint = 'ios' | 'android' | 'tiktok' | 'default';
@@ -80,12 +84,19 @@ function buildNavigateHeaders(ua = MOBILE_UA): Record<string, string> {
 
 function detectPlatform(hostname: string): string {
   const h = hostname.toLowerCase();
-  if (h.includes('youtube.com') || h.includes('youtu.be')) return 'youtube';
-  if (h.includes('tiktok.com')) return 'tiktok';
-  if (h.includes('instagram.com') || h.includes('instagr.am')) return 'instagram';
-  if (h.includes('facebook.com') || h.includes('fb.watch') || h.includes('fb.com'))
+  if (isExactHostOrSubdomain(h, 'youtube.com') || isExactHostOrSubdomain(h, 'youtu.be'))
+    return 'youtube';
+  if (isExactHostOrSubdomain(h, 'tiktok.com')) return 'tiktok';
+  if (isExactHostOrSubdomain(h, 'instagram.com') || isExactHostOrSubdomain(h, 'instagr.am'))
+    return 'instagram';
+  if (
+    isExactHostOrSubdomain(h, 'facebook.com') ||
+    isExactHostOrSubdomain(h, 'fb.watch') ||
+    isExactHostOrSubdomain(h, 'fb.com')
+  )
     return 'facebook';
-  if (h.includes('twitter.com') || h.includes('x.com')) return 'twitter';
+  if (isExactHostOrSubdomain(h, 'twitter.com') || isExactHostOrSubdomain(h, 'x.com'))
+    return 'twitter';
   return 'web';
 }
 
@@ -135,7 +146,7 @@ export function parseYouTubeVideoId(rawUrl: string): string | null {
       return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
     }
 
-    if (host.includes('youtube.com')) {
+    if (isExactHostOrSubdomain(host, 'youtube.com')) {
       const vParam = u.searchParams.get('v');
       if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) {
         return vParam;
@@ -1944,7 +1955,7 @@ export async function scanWebpageMedia(
     };
   }
 
-  const html = await response.text();
+  const html = await readResponseTextLimited(response, 1024 * 1024);
   const $ = cheerio.load(html);
   const title =
     $('meta[property="og:title"]').attr('content') ||
@@ -1964,7 +1975,7 @@ export async function scanWebpageMedia(
     }
     try {
       const abs = new URL(rawSrc, finalUrl).toString();
-      if (!/^https?:\/\//i.test(abs) || seen.has(abs)) return;
+      if (!/^https:\/\//i.test(abs) || seen.has(abs)) return;
       seen.add(abs);
       const extMatch = /\.([a-z0-9]{2,5})(?:$|\?)/i.exec(abs);
       const ext = extMatch
