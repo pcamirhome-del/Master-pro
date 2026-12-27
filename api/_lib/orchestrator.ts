@@ -49,6 +49,14 @@ export interface OrchestratorSuccessPayload extends ExtractedMediaResult {
   };
 }
 
+export type DiagnosticCode =
+  | 'short_url_resolve_failed'
+  | 'private_or_unavailable'
+  | 'photo_post_unsupported'
+  | 'all_providers_blocked'
+  | 'deadline_reached'
+  | 'no_media_links_parsed';
+
 export interface OrchestratorFailurePayload {
   error: string;
   succeededId: null;
@@ -58,9 +66,11 @@ export interface OrchestratorFailurePayload {
   hasMoreInPhase: boolean;
   phase: ExtractionPhase;
   deadlineReached?: boolean;
+  diagnosticCode?: DiagnosticCode;
 }
 
 const PER_ADAPTER_TIMEOUT_MS = 5500;
+const TIKWM_TIMEOUT_MS = 5000;
 const LOADER_POLL_TIMEOUT_MS = 4500;
 const GLOBAL_DEADLINE_MS = 21000;
 const MAX_PARALLEL_BATCH_SIZE = 3;
@@ -168,29 +178,225 @@ function isDirectMediaCandidateUrl(rawUrl: string, providerOriginHost: string): 
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const h = parsed.hostname.toLowerCase();
     const providerHost = providerOriginHost.toLowerCase().replace(/^www\./, '');
-    if (h === providerHost || h.endsWith(`.${providerHost}`)) return false;
+    // Allow dedicated media CDN paths from the adapter's own domain only if clearly /video/media/
+    if (h === providerHost || h.endsWith(`.${providerHost}`)) {
+      if (!/\/(?:video\/media|media\/hdplay|media\/play)\//i.test(parsed.pathname)) {
+        return false;
+      }
+    }
     if (isAdOrForeignHost(h)) return false;
 
     const pathLower = parsed.pathname.toLowerCase();
     const queryLower = parsed.search.toLowerCase();
-    if (/\.html?$|\.php$/i.test(pathLower) && !/video|download|media|mime=/.test(queryLower)) {
+    if (/\.html?$|\.php$/i.test(pathLower) && !/video|download|media|mime/.test(queryLower)) {
       return false;
     }
 
     const hasMediaExtension =
       /\.(mp4|webm|m4a|mp3|ogg|mov|jpg|jpeg|png|webp)(?:$|\?)/i.test(pathLower);
     const isKnownMediaCdn =
-      /(?:^|\.)(?:fbcdn\.net|cdninstagram\.com|googlevideo\.com|video\.twimg\.com|pbs\.twimg\.com|tiktokcdn[^.]*\.com|tiktokv\.com|byteoversea\.com|v\.pinimg\.com|i\.pinimg\.com|snapcdn\.app|rapidcdn\.app|dl\.tiktokcdn\.com|tikcdn\.io|ssscdn\.io)$/i.test(
+      /(?:^|\.)(?:fbcdn\.net|cdninstagram\.com|googlevideo\.com|video\.twimg\.com|pbs\.twimg\.com|tiktokcdn[^.]*\.com|tiktokv\.com|tiktokv\.us|tiktokw\.us|byteoversea\.com|ibytedtos\.com|ibyteimg\.com|muscdn\.com|musical\.ly|akamaized\.net|v\.pinimg\.com|i\.pinimg\.com|snapcdn\.app|rapidcdn\.app|tikcdn\.io|ssscdn\.io|tikwm\.com)$/i.test(
         h
       );
     const hasMediaQuery =
-      /(?:[?&](?:mime=(?:video|audio)|content-type=(?:video|audio))|\/videoplayback(?:$|\?))/i.test(
+      /(?:[?&](?:mime_type=(?:video(?:_mp4)?|audio(?:_mpeg|_mp4)?)|mime=(?:video|audio)|content-type=(?:video|audio))|\/videoplayback(?:$|\?)|\/(?:video\/tos|aweme\/v1\/play)\/)/i.test(
         pathLower + queryLower
       );
 
     return hasMediaExtension || isKnownMediaCdn || hasMediaQuery;
   } catch {
     return false;
+  }
+}
+
+async function probeRemoteIsMedia(
+  url: string,
+  timeoutMs = 2000
+): Promise<'video' | 'audio' | 'image' | 'html' | 'unknown'> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const { response, finalUrl } = await safeFetch(url, {
+      method: 'HEAD',
+      headers: { 'User-Agent': MOBILE_UA, Referer: 'https://www.tiktok.com/' },
+      signal: controller.signal,
+    });
+    await response.body?.cancel().catch(() => {});
+    if (isAdOrForeignHost(new URL(finalUrl).hostname)) return 'html';
+    if (!response.ok) return 'unknown';
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) return 'html';
+    if (ct.startsWith('video/')) return 'video';
+    if (ct.startsWith('audio/')) return 'audio';
+    if (ct.startsWith('image/')) return 'image';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const TIKTOK_TRACKING_PARAMS = new Set([
+  'is_from_webapp',
+  'sender_device',
+  'sender_web_id',
+  '_r',
+  '_t',
+  'lang',
+  'web_id',
+  'share_app_id',
+  'share_link_id',
+  'share_item_id',
+  'checksum',
+  'u_code',
+  'sec_uid',
+  'sec_user_id',
+  'timestamp',
+  'utm_source',
+  'utm_campaign',
+  'utm_medium',
+  'social_sharing',
+  'preview_pb',
+  'tt_from',
+  'referer_url',
+  'refer',
+]);
+
+export interface NormalizedTikTokUrl {
+  ok: boolean;
+  canonicalUrl: string;
+  videoId: string | null;
+  isPhotoPost: boolean;
+  wasShortUrl: boolean;
+}
+
+export async function normalizeTikTokUrl(rawUrl: string): Promise<NormalizedTikTokUrl> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return {
+      ok: false,
+      canonicalUrl: rawUrl,
+      videoId: null,
+      isPhotoPost: false,
+      wasShortUrl: false,
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isShort =
+    host === 'vt.tiktok.com' ||
+    host === 'vm.tiktok.com' ||
+    host.endsWith('.vt.tiktok.com') ||
+    host.endsWith('.vm.tiktok.com') ||
+    (host.includes('tiktok.com') && /^\/t\/[A-Za-z0-9_-]+/i.test(parsed.pathname));
+
+  let resolvedUrl = rawUrl;
+  if (isShort) {
+    let expanded: string | null = null;
+    for (const method of ['HEAD', 'GET'] as const) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3000);
+      try {
+        const { response, finalUrl } = await safeFetch(rawUrl, {
+          method,
+          headers: {
+            'User-Agent': MOBILE_UA,
+            Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+          },
+          signal: ctrl.signal,
+        });
+        await response.body?.cancel().catch(() => {});
+        const fh = new URL(finalUrl).hostname.toLowerCase();
+        if (!isAdOrForeignHost(fh) && fh.includes('tiktok.com')) {
+          if (/\/(?:video|photo)\/\d+/i.test(finalUrl) || finalUrl !== rawUrl) {
+            expanded = finalUrl;
+            break;
+          }
+        }
+      } catch {
+        // retry with GET if HEAD failed
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!expanded) {
+      return {
+        ok: false,
+        canonicalUrl: rawUrl,
+        videoId: null,
+        isPhotoPost: false,
+        wasShortUrl: true,
+      };
+    }
+    resolvedUrl = expanded;
+  }
+
+  let canonical = new URL(resolvedUrl);
+  for (const key of Array.from(canonical.searchParams.keys())) {
+    if (TIKTOK_TRACKING_PARAMS.has(key.toLowerCase())) {
+      canonical.searchParams.delete(key);
+    }
+  }
+  const match = /\/(video|photo)\/(\d+)/i.exec(canonical.pathname);
+  const isPhotoPost = match?.[1]?.toLowerCase() === 'photo';
+  const videoId = match?.[2] || null;
+
+  return {
+    ok: true,
+    canonicalUrl: canonical.toString(),
+    videoId,
+    isPhotoPost,
+    wasShortUrl: isShort,
+  };
+}
+
+export async function fetchTikTokOEmbed(
+  canonicalUrl: string
+): Promise<{
+  available: boolean;
+  title: string | null;
+  thumbnail: string | null;
+  author: string | null;
+} | null> {
+  const endpoint = `https://www.tiktok.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    const { response } = await safeFetch(endpoint, {
+      method: 'GET',
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        Accept: 'application/json',
+      },
+      signal: ctrl.signal,
+    });
+    if (response.status === 400 || response.status === 404) {
+      return { available: false, title: null, thumbnail: null, author: null };
+    }
+    if (!response.ok) return null;
+    const data = (await response.json().catch(() => null)) as {
+      title?: string;
+      thumbnail_url?: string;
+      author_name?: string;
+    } | null;
+    if (!data) return null;
+    return {
+      available: true,
+      title: data.title?.trim() || null,
+      thumbnail:
+        data.thumbnail_url && /^https?:\/\//i.test(data.thumbnail_url)
+          ? data.thumbnail_url
+          : null,
+      author: data.author_name?.trim() || null,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -819,6 +1025,169 @@ async function runFormOrAjaxProvider(
   return { id: provider.id, ok: false, blocked: sawBlocked };
 }
 
+async function resolveTikWmMediaUrl(raw?: string): Promise<string | null> {
+  if (!raw || typeof raw !== 'string') return null;
+  let abs: string;
+  try {
+    abs = new URL(raw.trim(), 'https://www.tikwm.com').toString();
+  } catch {
+    return null;
+  }
+  const valid = await validatePublicHttpUrl(abs);
+  if (!valid || isAdOrForeignHost(valid.hostname)) return null;
+  if (!isDirectMediaCandidateUrl(valid.toString(), 'www.tikwm.com')) {
+    const probed = await probeRemoteIsMedia(valid.toString(), 1800);
+    if (probed !== 'video' && probed !== 'audio' && probed !== 'image') {
+      return null;
+    }
+  }
+  return valid.toString();
+}
+
+async function runTikWmProvider(
+  provider: ProviderEntry,
+  targetUrl: string,
+  platform: SupportedPlatform,
+  signal: AbortSignal
+): Promise<ProviderAttemptOutcome> {
+  const endpoint = 'https://www.tikwm.com/api/';
+  const body = new URLSearchParams({ url: targetUrl, hd: '1' }).toString();
+
+  const { response, finalUrl } = await safeFetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'User-Agent': DESKTOP_UA,
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      Referer: 'https://www.tikwm.com/',
+    },
+    body,
+    signal,
+  });
+
+  if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
+    return { id: provider.id, ok: false, blocked: true };
+  }
+
+  const text = await response.text().catch(() => '');
+  if (isBlockedOrChallenge(response.status, text)) {
+    return { id: provider.id, ok: false, blocked: true };
+  }
+  if (!response.ok) return { id: provider.id, ok: false, blocked: false };
+
+  let json: {
+    code?: number;
+    msg?: string;
+    data?: {
+      title?: string;
+      cover?: string;
+      origin_cover?: string;
+      duration?: number;
+      author?: { nickname?: string; unique_id?: string };
+      hdplay?: string;
+      play?: string;
+      music?: string;
+      images?: string[];
+      hd_size?: number;
+      size?: number;
+    };
+  };
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return { id: provider.id, ok: false, blocked: false };
+  }
+
+  if (json.code !== 0 || !json.data) {
+    const msg = (json.msg || '').toLowerCase();
+    const isRateLimited = msg.includes('limit') || msg.includes('frequently');
+    return { id: provider.id, ok: false, blocked: isRateLimited };
+  }
+
+  const d = json.data;
+  const qualities: ParsedQuality[] = [];
+
+  if (Array.isArray(d.images) && d.images.length > 0) {
+    const resolvedImages = await Promise.all(
+      d.images.slice(0, 12).map((img) => resolveTikWmMediaUrl(img))
+    );
+    resolvedImages.forEach((imgUrl, idx) => {
+      if (imgUrl) {
+        qualities.push({
+          label: `صورة أصلية #${idx + 1}`,
+          format: 'jpg',
+          url: imgUrl,
+          height: null,
+          mode: 'image',
+          size: null,
+        });
+      }
+    });
+  } else {
+    const [hdUrl, sdUrl, musicUrl] = await Promise.all([
+      resolveTikWmMediaUrl(d.hdplay),
+      resolveTikWmMediaUrl(d.play),
+      resolveTikWmMediaUrl(d.music),
+    ]);
+
+    if (hdUrl) {
+      qualities.push({
+        label: '1080p HD بدون علامة مائية (MP4)',
+        format: 'mp4',
+        url: hdUrl,
+        height: 1080,
+        mode: 'video',
+        size: d.hd_size && d.hd_size > 0 ? d.hd_size : null,
+      });
+    }
+    if (sdUrl && sdUrl !== hdUrl) {
+      qualities.push({
+        label: 'بدون علامة مائية (MP4)',
+        format: 'mp4',
+        url: sdUrl,
+        height: 720,
+        mode: 'video',
+        size: d.size && d.size > 0 ? d.size : null,
+      });
+    }
+    if (musicUrl) {
+      qualities.push({
+        label: 'تحميل الصوت الأصلي MP3',
+        format: 'mp3',
+        url: musicUrl,
+        height: null,
+        mode: 'audio',
+        size: null,
+      });
+    }
+  }
+
+  if (!qualities.length) {
+    return { id: provider.id, ok: false, blocked: false };
+  }
+
+  const thumb =
+    (d.origin_cover && /^https?:\/\//i.test(d.origin_cover) && d.origin_cover) ||
+    (d.cover && /^https?:\/\//i.test(d.cover) && d.cover) ||
+    null;
+
+  const built = toExtractedMediaResult(
+    {
+      title: d.title?.trim() || null,
+      thumbnail: thumb,
+      qualities,
+    },
+    targetUrl,
+    platform
+  );
+  if (d.duration && d.duration > 0) built.duration = d.duration;
+  if (d.author?.nickname || d.author?.unique_id) {
+    built.uploader = d.author.nickname || d.author.unique_id || 'TikTok';
+  }
+
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
 async function executeProviderAttempt(
   provider: ProviderEntry,
   targetUrl: string,
@@ -830,13 +1199,18 @@ async function executeProviderAttempt(
   const onParentAbort = () => controller.abort();
   parentSignal.addEventListener('abort', onParentAbort, { once: true });
   const providerCap =
-    provider.strategy === 'loader_api'
+    provider.strategy === 'tikwm_api'
+      ? TIKWM_TIMEOUT_MS
+      : provider.strategy === 'loader_api'
       ? LOADER_POLL_TIMEOUT_MS
       : PER_ADAPTER_TIMEOUT_MS;
   const boundedTimeout = Math.max(800, Math.min(providerCap, remainingGlobalMs));
   const timer = setTimeout(() => controller.abort(), boundedTimeout);
 
   try {
+    if (provider.strategy === 'tikwm_api') {
+      return await runTikWmProvider(provider, targetUrl, platform, controller.signal);
+    }
     if (provider.strategy === 'cobalt_api') {
       return await runCobaltProvider(provider, targetUrl, platform, controller.signal);
     }
@@ -862,6 +1236,7 @@ async function raceProviderBatch(
   winner: OrchestratorSuccessPayload | null;
   failedIds: string[];
   blockedIds: string[];
+  deadlineReached: boolean;
 }> {
   const startedAt = Date.now();
   const remainingGlobalMs = globalDeadlineAt - startedAt;
@@ -870,19 +1245,38 @@ async function raceProviderBatch(
   const blockedIds: string[] = [];
 
   if (batch.length === 0 || remainingGlobalMs < 800) {
-    return { winner: null, failedIds, blockedIds };
+    return {
+      winner: null,
+      failedIds,
+      blockedIds,
+      deadlineReached: remainingGlobalMs < 800,
+    };
   }
 
   return new Promise((resolve) => {
     let settled = false;
     let remaining = batch.length;
+    let deadlineHit = false;
 
     const finish = (winner: OrchestratorSuccessPayload | null) => {
       if (settled) return;
       settled = true;
       batchController.abort();
-      resolve({ winner, failedIds, blockedIds });
+      // Do NOT blame providers aborted solely because the global deadline expired
+      resolve({
+        winner,
+        failedIds: deadlineHit ? [] : failedIds,
+        blockedIds: deadlineHit ? [] : blockedIds,
+        deadlineReached: deadlineHit,
+      });
     };
+
+    const deadlineTimer = setTimeout(() => {
+      if (!settled) {
+        deadlineHit = true;
+        finish(null);
+      }
+    }, Math.max(500, remainingGlobalMs - 200));
 
     for (const provider of batch) {
       executeProviderAttempt(
@@ -893,8 +1287,9 @@ async function raceProviderBatch(
         remainingGlobalMs
       )
         .then((outcome) => {
-          if (settled) return;
+          if (settled || deadlineHit) return;
           if (outcome.ok && outcome.result && outcome.result.formats.length > 0) {
+            clearTimeout(deadlineTimer);
             const meta = {
               succeededId: outcome.id,
               failedIds,
@@ -915,11 +1310,12 @@ async function raceProviderBatch(
           else failedIds.push(outcome.id);
         })
         .catch(() => {
-          if (!settled) failedIds.push(provider.id);
+          if (!settled && !deadlineHit) failedIds.push(provider.id);
         })
         .finally(() => {
           remaining -= 1;
           if (remaining <= 0 && !settled) {
+            clearTimeout(deadlineTimer);
             finish(null);
           }
         });
@@ -1047,18 +1443,28 @@ export async function runOrchestratedExtraction(
     }
 
     const nextOffset = batchOffset + slice.length;
-    const deadlineReached = Date.now() >= globalDeadlineAt - 1000;
+    const deadlineReached =
+      raceResult.deadlineReached || Date.now() >= globalDeadlineAt - 1000;
+    const diagnosticCode: DiagnosticCode = deadlineReached
+      ? 'deadline_reached'
+      : slice.length === 0 && candidates.length === 0
+      ? 'all_providers_blocked'
+      : raceResult.blockedIds.length > 0 && raceResult.failedIds.length === 0
+      ? 'all_providers_blocked'
+      : 'no_media_links_parsed';
+
     return {
       ok: false,
       payload: {
         error: UNIFIED_EXTRACTION_FAILURE_MESSAGE,
         succeededId: null,
-        failedIds: raceResult.failedIds,
-        blockedIds: raceResult.blockedIds,
+        failedIds: deadlineReached ? [] : raceResult.failedIds,
+        blockedIds: deadlineReached ? [] : raceResult.blockedIds,
         nextOffset,
         hasMoreInPhase: !deadlineReached && nextOffset < candidates.length,
         phase: 'platform',
         deadlineReached,
+        diagnosticCode,
       },
     };
   }
@@ -1081,18 +1487,28 @@ export async function runOrchestratedExtraction(
   }
 
   const nextOffset = batchOffset + fbSlice.length;
-  const deadlineReached = Date.now() >= globalDeadlineAt - 1000;
+  const deadlineReached =
+    fbRace.deadlineReached || Date.now() >= globalDeadlineAt - 1000;
+  const diagnosticCode: DiagnosticCode = deadlineReached
+    ? 'deadline_reached'
+    : fbSlice.length === 0 && fallbackCandidates.length === 0
+    ? 'all_providers_blocked'
+    : fbRace.blockedIds.length > 0 && fbRace.failedIds.length === 0
+    ? 'all_providers_blocked'
+    : 'no_media_links_parsed';
+
   return {
     ok: false,
     payload: {
       error: UNIFIED_EXTRACTION_FAILURE_MESSAGE,
       succeededId: null,
-      failedIds: fbRace.failedIds,
-      blockedIds: fbRace.blockedIds,
+      failedIds: deadlineReached ? [] : fbRace.failedIds,
+      blockedIds: deadlineReached ? [] : fbRace.blockedIds,
       nextOffset,
       hasMoreInPhase: !deadlineReached && nextOffset < fallbackCandidates.length,
       phase: 'fallback',
       deadlineReached,
+      diagnosticCode,
     },
   };
 }

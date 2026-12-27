@@ -28,6 +28,14 @@ interface ExtractApiResponse extends InspectedMedia {
   _meta?: ExtractApiMeta;
 }
 
+type DiagnosticCode =
+  | 'short_url_resolve_failed'
+  | 'private_or_unavailable'
+  | 'photo_post_unsupported'
+  | 'all_providers_blocked'
+  | 'deadline_reached'
+  | 'no_media_links_parsed';
+
 interface ExtractApiFailure {
   error?: string;
   succeededId?: null;
@@ -36,7 +44,23 @@ interface ExtractApiFailure {
   nextOffset?: number;
   hasMoreInPhase?: boolean;
   deadlineReached?: boolean;
+  diagnosticCode?: DiagnosticCode;
 }
+
+const DIAGNOSTIC_MESSAGES: Record<DiagnosticCode, string> = {
+  short_url_resolve_failed:
+    'تعذر توسيع الرابط المختصر من تيك توك. يرجى نسخ الرابط الكامل ثم المحاولة مرة أخرى.',
+  private_or_unavailable:
+    'هذا المقطع خاص أو محذوف أو غير متاح للعامة حالياً.',
+  photo_post_unsupported:
+    'تعذر استخراج صور هذا المنشور حالياً. تأكد أن المنشور عام ثم اضغط «إعادة المحاولة».',
+  all_providers_blocked:
+    'تم تقييد جميع مسارات الاستخراج مؤقتاً من السحابة. انتظر قليلاً أو اضغط «إعادة المحاولة».',
+  deadline_reached:
+    'انتهت المهلة الزمنية لمحاولة الاستخراج قبل اكتمال باقي المسارات. اضغط «إعادة المحاولة».',
+  no_media_links_parsed:
+    'تعذر العثور على روابط وسائط مباشرة قابلة للتحميل لهذا الرابط حالياً.',
+};
 
 const CIRCUIT_STORAGE_KEY = 'mediasafe-provider-cb-v1';
 const COOLDOWN_MS = 45 * 60 * 1000; // 45 minutes
@@ -289,12 +313,22 @@ export async function orchestrateExtraction(
       if (primaryRes.status === 400) {
         throw new Error(primaryRes.data.error || 'الرابط غير صالح.');
       }
-      if (primaryRes.data.error) {
+      if (primaryRes.data.diagnosticCode === 'short_url_resolve_failed') {
+        throw new Error(DIAGNOSTIC_MESSAGES.short_url_resolve_failed);
+      }
+      if (primaryRes.data.diagnosticCode) {
+        lastErrorMessage =
+          primaryRes.data.error || DIAGNOSTIC_MESSAGES[primaryRes.data.diagnosticCode];
+      } else if (primaryRes.data.error) {
         lastErrorMessage = primaryRes.data.error;
       }
     }
   } catch (err) {
-    if (err instanceof Error && err.message.includes('الرابط غير صالح')) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('الرابط غير صالح') ||
+        err.message.includes('الرابط المختصر'))
+    ) {
       throw err;
     }
   }
@@ -338,15 +372,31 @@ export async function orchestrateExtraction(
               : media;
           }
         } else {
-          recordOutcome(circuitMap, {
-            failedIds: res.data.failedIds,
-            blockedIds: res.data.blockedIds,
-          });
-          if (res.data.error) lastErrorMessage = res.data.error;
+          // Do NOT penalize providers aborted solely due to global deadline
+          if (!res.data.deadlineReached) {
+            recordOutcome(circuitMap, {
+              failedIds: res.data.failedIds,
+              blockedIds: res.data.blockedIds,
+            });
+          }
+          if (res.data.diagnosticCode) {
+            lastErrorMessage =
+              DIAGNOSTIC_MESSAGES[res.data.diagnosticCode] ||
+              res.data.error ||
+              lastErrorMessage;
+          } else if (res.data.error) {
+            lastErrorMessage = res.data.error;
+          }
+          if (res.data.diagnosticCode === 'private_or_unavailable') {
+            throw new Error(DIAGNOSTIC_MESSAGES.private_or_unavailable);
+          }
           if (!res.data.hasMoreInPhase || res.data.deadlineReached) break;
           offset = res.data.nextOffset ?? offset + BATCH_SIZE;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message === DIAGNOSTIC_MESSAGES.private_or_unavailable) {
+          throw err;
+        }
         break;
       }
     }
@@ -390,11 +440,21 @@ export async function orchestrateExtraction(
               : media;
           }
         } else {
-          recordOutcome(circuitMap, {
-            failedIds: res.data.failedIds,
-            blockedIds: res.data.blockedIds,
-          });
-          if (res.data.error) lastErrorMessage = res.data.error;
+          // Do NOT penalize providers aborted solely due to global deadline
+          if (!res.data.deadlineReached) {
+            recordOutcome(circuitMap, {
+              failedIds: res.data.failedIds,
+              blockedIds: res.data.blockedIds,
+            });
+          }
+          if (res.data.diagnosticCode) {
+            lastErrorMessage =
+              DIAGNOSTIC_MESSAGES[res.data.diagnosticCode] ||
+              res.data.error ||
+              lastErrorMessage;
+          } else if (res.data.error) {
+            lastErrorMessage = res.data.error;
+          }
           if (!res.data.hasMoreInPhase || res.data.deadlineReached) break;
           fbOffset = res.data.nextOffset ?? fbOffset + BATCH_SIZE;
         }

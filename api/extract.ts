@@ -1,6 +1,9 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
   UNIFIED_EXTRACTION_FAILURE_MESSAGE,
+  detectPlatformFromUrl,
+  fetchTikTokOEmbed,
+  normalizeTikTokUrl,
   runOrchestratedExtraction,
   type ExtractionPhase,
 } from './_lib/orchestrator.ts';
@@ -141,7 +144,7 @@ export default async function handler(
     });
   }
 
-  const targetUrl = validUrl.toString();
+  let targetUrl = validUrl.toString();
   const requestStartedAt = Date.now();
   const phase = parsePhase(req.body?.phase);
   const skipIds = sanitizeIdList(req.body?.skipIds ?? req.body?.excludeProviderIds);
@@ -149,9 +152,30 @@ export default async function handler(
   const batchOffset = Math.max(0, Math.min(60, Number(req.body?.batchOffset) || 0));
   const batchSize = Math.max(1, Math.min(3, Number(req.body?.batchSize) || 3));
 
-  const host = validUrl.hostname.toLowerCase();
-  const isYouTube = host.includes('youtube.com') || host.includes('youtu.be');
+  const detectedPlatform = detectPlatformFromUrl(targetUrl);
+  const isTikTok = detectedPlatform === 'tiktok';
+  const isYouTube = detectedPlatform === 'youtube';
   const youtubeApiKey = process.env.YOUTUBE_API_KEY?.trim();
+
+  // Normalize & expand short TikTok links (vt/vm/tiktok.com/t/...) before extraction
+  let isTikTokPhotoPost = false;
+  if (isTikTok) {
+    const normalized = await normalizeTikTokUrl(targetUrl);
+    if (!normalized.ok && normalized.wasShortUrl) {
+      return res.status(422).json({
+        error: 'تعذر فتح الرابط المختصر من تيك توك. يرجى نسخ الرابط الكامل والمحاولة مرة أخرى.',
+        succeededId: null,
+        failedIds: [],
+        blockedIds: [],
+        nextOffset: 0,
+        hasMoreInPhase: false,
+        phase,
+        diagnosticCode: 'short_url_resolve_failed',
+      });
+    }
+    targetUrl = normalized.canonicalUrl;
+    isTikTokPhotoPost = normalized.isPhotoPost;
+  }
 
   // Official YouTube Data API v3 metadata during primary phase (non-blocking)
   let officialMeta: ExtractedMediaResult | null = null;
@@ -163,6 +187,7 @@ export default async function handler(
         succeededId: null,
         failedIds: [],
         blockedIds: [],
+        diagnosticCode: 'private_or_unavailable',
       });
     }
     officialMeta = await fetchYouTubeOfficialMetadata(
@@ -215,6 +240,24 @@ export default async function handler(
       });
     }
 
+    // For TikTok failures on final/fallback check, consult oEmbed to distinguish private/deleted posts
+    if (isTikTok && (phase === 'fallback' || (!outcome.payload.hasMoreInPhase && phase === 'platform'))) {
+      const oembed = await fetchTikTokOEmbed(targetUrl);
+      if (oembed && !oembed.available) {
+        return res.status(422).json({
+          ...outcome.payload,
+          error: 'هذا المقطع من تيك توك خاص أو محذوف أو غير متاح للعامة.',
+          diagnosticCode: 'private_or_unavailable',
+        });
+      }
+      if (isTikTokPhotoPost && !outcome.payload.deadlineReached) {
+        return res.status(422).json({
+          ...outcome.payload,
+          diagnosticCode: 'photo_post_unsupported',
+        });
+      }
+    }
+
     return res.status(422).json(outcome.payload);
   } catch {
     if (officialMeta) {
@@ -233,6 +276,7 @@ export default async function handler(
       nextOffset: batchOffset + batchSize,
       hasMoreInPhase: false,
       phase,
+      diagnosticCode: 'no_media_links_parsed',
     });
   }
 }

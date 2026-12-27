@@ -9,6 +9,7 @@ export type RegistryPlatform =
 
 export type ProviderStrategy =
   | 'cobalt_api'
+  | 'tikwm_api'
   | 'form_ajax'
   | 'html_form'
   | 'loader_api';
@@ -131,7 +132,14 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     urlFields: ['url'],
   },
 
-  // --- TikTok (9) ---
+  // --- TikTok (1 dedicated JSON adapter + 9 filtered providers) ---
+  {
+    id: 'tt-00',
+    url: 'https://www.tikwm.com/api/',
+    platforms: ['tiktok'],
+    latencyMs: 120,
+    strategy: 'tikwm_api',
+  },
   {
     id: 'tt-01',
     url: 'https://snaptik.app/ar3',

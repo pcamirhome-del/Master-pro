@@ -7,12 +7,18 @@ import {
   CheckCircle2,
   Loader2,
   RefreshCw,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { DownloaderTab } from './components/DownloaderTab';
 import { HomeBrowserTab } from './components/HomeBrowserTab';
 import { LibraryTab } from './components/LibraryTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import {
+  CHANGELOG_STORAGE_KEY,
+  LATEST_CHANGELOG_VERSION,
+  UpdatesModal,
+} from './components/UpdatesModal';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { usePWAUpdate } from './hooks/usePWAUpdate';
 import {
@@ -64,6 +70,24 @@ export default function App() {
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
   const [externalInspectUrl, setExternalInspectUrl] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [showUpdatesModal, setShowUpdatesModal] = useState(false);
+  const [hasUnseenChangelog, setHasUnseenChangelog] = useState(() => {
+    try {
+      return localStorage.getItem(CHANGELOG_STORAGE_KEY) !== LATEST_CHANGELOG_VERSION;
+    } catch {
+      return true;
+    }
+  });
+
+  const handleOpenUpdates = useCallback(() => {
+    setShowUpdatesModal(true);
+    setHasUnseenChangelog(false);
+    try {
+      localStorage.setItem(CHANGELOG_STORAGE_KEY, LATEST_CHANGELOG_VERSION);
+    } catch {
+      // Ignore storage quota/private mode errors
+    }
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -293,7 +317,7 @@ export default function App() {
       className="min-h-screen flex flex-col overflow-x-hidden pb-[calc(5.5rem+env(safe-area-inset-bottom))]"
     >
       <header className="border-b border-sky-400/15 bg-[#060d1f]/75 backdrop-blur-md">
-        <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-8">
+        <div className="max-w-6xl mx-auto px-3 sm:px-4 py-2.5 sm:py-3 flex flex-wrap items-center justify-between gap-2 sm:gap-6">
           <a
             href="/"
             onClick={(e) => {
@@ -344,13 +368,28 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleOpenUpdates}
+              aria-label="Update - عرض التعديلات الجديدة"
+              className="relative min-h-[44px] px-3 sm:px-3.5 rounded-xl border border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25 active:scale-[0.98] transition-all text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4 text-sky-300 shrink-0" />
+              <span>Update</span>
+              {(hasUnseenChangelog || hasUpdate) && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-1 -left-1 h-2.5 w-2.5 rounded-full bg-amber-400 ring-2 ring-[#060d1f]"
+                />
+              )}
+            </button>
             {hasUpdate && (
               <button
                 type="button"
                 onClick={applyUpdate}
                 disabled={updating}
-                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl border border-amber-400/55 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30 active:scale-[0.98] transition-all text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-65"
+                className="min-h-[44px] px-3 sm:px-3.5 rounded-xl border border-amber-400/55 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30 active:scale-[0.98] transition-all text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-65"
               >
                 {updating ? (
                   <Loader2 className="w-4 h-4 animate-spin shrink-0" />
@@ -479,6 +518,13 @@ export default function App() {
           </button>
         </div>
       </nav>
+      <UpdatesModal
+        isOpen={showUpdatesModal}
+        onClose={() => setShowUpdatesModal(false)}
+        hasUpdate={hasUpdate}
+        updating={updating}
+        onApplyUpdate={applyUpdate}
+      />
     </div>
   );
 }
