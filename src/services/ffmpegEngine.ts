@@ -34,7 +34,7 @@ async function fetchVerifiedBlobUrl(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 30_000);
   try {
-    const res = await fetch(url, { mode: 'cors', signal: controller.signal });
+    const res = await fetch(url, { mode: 'cors', referrerPolicy: 'no-referrer', signal: controller.signal });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }

@@ -100,6 +100,9 @@ export async function startOrResumeDownload(
       response = await fetch(currentJob.directUrl, {
         headers,
         mode: 'cors',
+        // Some CDNs (e.g. video.twimg.com) return 403 when a foreign
+        // Referer is sent; omitting it lets the direct download work.
+        referrerPolicy: 'no-referrer',
         signal: controller.signal,
       });
     } catch (directErr) {

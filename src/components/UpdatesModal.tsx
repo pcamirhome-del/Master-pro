@@ -35,8 +35,23 @@ interface ChangelogRelease {
 
 const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
-    version: '2.5.0',
+    version: '2.5.1',
     label: 'التحديث الحالي',
+    date: 'أحدث التعديلات',
+    entries: [
+      {
+        id: 'x-download-403-fix-v251',
+        title: 'إصلاح تحميل فيديوهات X (خطأ 403)',
+        description:
+          'إرسال طلبات التحميل المباشر من غير Referer حتى لا يرفض مصدر فيديوهات X الطلب، فيعمل زر التحميل داخل الموقع مباشرة.',
+        icon: 'zap',
+        isNew: true,
+      },
+    ],
+  },
+  {
+    version: '2.5.0',
+    label: 'إصدار سابق',
     date: 'أحدث التعديلات',
     entries: [
       {
