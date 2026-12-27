@@ -509,6 +509,7 @@ interface ParsedQuality {
   height: number | null;
   mode: ExtractedMode;
   size: number | null;
+  hasAudio?: boolean;
 }
 
 function inferFormat(rawUrl: string, hintText = ''): {
@@ -722,7 +723,7 @@ function toExtractedMediaResult(
       tbr: null,
       filesize: top.size,
       hasVideo: true,
-      hasAudio: true,
+      hasAudio: top.hasAudio ?? true,
       isOriginalBest: true,
       directUrl: top.url,
       clientHint: 'default',
@@ -741,7 +742,7 @@ function toExtractedMediaResult(
         tbr: null,
         filesize: v.size,
         hasVideo: true,
-        hasAudio: true,
+        hasAudio: v.hasAudio ?? true,
         isOriginalBest: false,
         directUrl: v.url,
         clientHint: 'default',
@@ -837,6 +838,9 @@ async function runCobaltProvider(
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
+      ...(process.env.COBALT_API_KEY?.trim()
+        ? { Authorization: `Api-Key ${process.env.COBALT_API_KEY.trim()}` }
+        : {}),
     },
     body: JSON.stringify({
       url: targetUrl,
@@ -1382,6 +1386,309 @@ async function runTikWmProvider(
   return { id: provider.id, ok: true, blocked: false, result: built };
 }
 
+// ── Documented public JSON APIs (verified live 2026-12-27) ──────────────────
+// Honest User-Agent, no cookies, no account, no challenge bypass. Media URLs
+// are allow-listed to the platform CDN and re-validated through urlGuard, so
+// the file itself is downloaded by the browser from the source CDN and never
+// passes through Vercel.
+const JSON_API_UA = 'MasterPro/1.0 (+https://master-pro-dusky.vercel.app)';
+const JSON_API_TIMEOUT_MS = 6500;
+// Providers proven to return direct media go first, ahead of legacy form sites.
+const PROVEN_PROVIDER_IDS = ['tw-10', 'pi-10', 'ig-08', 'yt-07', 'shared-03'];
+
+async function fetchProviderJson(
+  provider: ProviderEntry,
+  endpoint: string,
+  signal: AbortSignal,
+  extraHeaders: Record<string, string> = {}
+): Promise<{ ok: true; data: unknown } | { ok: false; outcome: ProviderAttemptOutcome }> {
+  const { response, finalUrl } = await safeFetch(endpoint, {
+    method: 'GET',
+    headers: { 'User-Agent': JSON_API_UA, Accept: 'application/json', ...extraHeaders },
+    signal,
+  });
+  if (isAdOrForeignHost(new URL(finalUrl).hostname)) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' } };
+  }
+  let rawText = '';
+  try {
+    rawText = await readResponseTextLimited(response);
+  } catch {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' } };
+  }
+  const blockReason = classifyBlockReason(response.status, rawText);
+  if (blockReason) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: true, reason: blockReason } };
+  }
+  if (response.status === 401 || response.status === 429) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: true, reason: 'http429' } };
+  }
+  if (!response.ok) {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'otherFailed' } };
+  }
+  try {
+    return { ok: true, data: JSON.parse(rawText) };
+  } catch {
+    return { ok: false, outcome: { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' } };
+  }
+}
+
+async function validatedCdnUrl(
+  raw: unknown,
+  allowedDomains: string[]
+): Promise<string | null> {
+  if (typeof raw !== 'string' || !raw.startsWith('https://')) return null;
+  const valid = await validatePublicHttpUrl(raw);
+  if (!valid || valid.protocol !== 'https:') return null;
+  if (!allowedDomains.some((d) => isExactHostOrSubdomain(valid.hostname, d))) return null;
+  if (isAdOrForeignHost(valid.hostname)) return null;
+  return valid.toString();
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+function asString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+function asNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+async function runFxTwitterProvider(
+  provider: ProviderEntry,
+  targetUrl: string,
+  platform: SupportedPlatform,
+  signal: AbortSignal
+): Promise<ProviderAttemptOutcome> {
+  const statusId = /\/status(?:es)?\/(\d{5,25})(?:[/?#]|$)/.exec(targetUrl)?.[1];
+  if (!statusId) return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  const fetched = await fetchProviderJson(
+    provider,
+    `https://api.fxtwitter.com/2/status/${statusId}`,
+    signal
+  );
+  if (!fetched.ok) return fetched.outcome;
+  const status = asRecord(asRecord(fetched.data).status);
+  const media = asRecord(status.media);
+  const qualities: ParsedQuality[] = [];
+  let thumbnail: string | null = null;
+  let duration: number | null = null;
+  for (const videoRaw of asArray(media.videos)) {
+    const video = asRecord(videoRaw);
+    duration = duration ?? asNumber(video.duration);
+    thumbnail = thumbnail ?? (await validatedCdnUrl(video.thumbnail_url, ['pbs.twimg.com']));
+    for (const formatRaw of asArray(video.formats)) {
+      const format = asRecord(formatRaw);
+      if (asString(format.container)?.toLowerCase() !== 'mp4') continue;
+      const url = await validatedCdnUrl(format.url, ['video.twimg.com']);
+      if (!url) continue;
+      const dims = /\/(\d{2,5})x(\d{2,5})\//.exec(url);
+      const height = dims ? Number(dims[2]) : null;
+      qualities.push({
+        label: height ? `${height}p (MP4)` : 'جودة متاحة (MP4)',
+        format: 'mp4',
+        url,
+        height,
+        mode: 'video',
+        size: null,
+        hasAudio: true,
+      });
+    }
+  }
+  if (!qualities.length) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
+  const author = asRecord(status.author);
+  const built = toExtractedMediaResult(
+    { title: asString(status.text)?.slice(0, 140) || null, thumbnail, qualities },
+    targetUrl,
+    platform
+  );
+  if (duration) built.duration = Math.round(duration);
+  const handle = asString(author.screen_name);
+  if (handle) built.uploader = `@${handle}`;
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runPinterestWidgetProvider(
+  provider: ProviderEntry,
+  targetUrl: string,
+  platform: SupportedPlatform,
+  signal: AbortSignal
+): Promise<ProviderAttemptOutcome> {
+  const pinId = /\/pin\/(\d{5,25})(?:[/?#]|$)/.exec(targetUrl)?.[1];
+  if (!pinId) return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  const fetched = await fetchProviderJson(
+    provider,
+    `https://widgets.pinterest.com/v3/pidgets/pins/info/?pin_ids=${pinId}&sub=www&base_scheme=https`,
+    signal
+  );
+  if (!fetched.ok) return fetched.outcome;
+  const pin = asRecord(asArray(asRecord(fetched.data).data)[0]);
+  if (asString(pin.error)) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
+  const qualities: ParsedQuality[] = [];
+  let durationMs: number | null = null;
+  const videoList = asRecord(asRecord(pin.videos).video_list);
+  for (const [key, variantRaw] of Object.entries(videoList)) {
+    const variant = asRecord(variantRaw);
+    const rawUrl = asString(variant.url);
+    if (!rawUrl || !/\.mp4(?:\?|$)/i.test(rawUrl)) continue; // skip HLS playlists
+    const url = await validatedCdnUrl(rawUrl, ['pinimg.com']);
+    if (!url) continue;
+    const height = asNumber(variant.height);
+    durationMs = durationMs ?? asNumber(variant.duration);
+    qualities.push({
+      label: height ? `${height}p (MP4)` : `جودة ${key.replace(/^V_/, '')} (MP4)`,
+      format: 'mp4',
+      url,
+      height,
+      mode: 'video',
+      size: null,
+      hasAudio: true,
+    });
+  }
+  const images = asRecord(pin.images);
+  const originalImage = asRecord(images.orig);
+  const thumbnail = await validatedCdnUrl(originalImage.url, ['pinimg.com']);
+  if (!qualities.length && thumbnail) {
+    qualities.push({
+      label: 'الصورة الأصلية الأعلى',
+      format: 'jpg',
+      url: thumbnail,
+      height: asNumber(originalImage.height),
+      mode: 'image',
+      size: null,
+    });
+  }
+  if (!qualities.length) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
+  const built = toExtractedMediaResult(
+    {
+      title: asString(pin.title) || asString(pin.description)?.slice(0, 140) || null,
+      thumbnail,
+      qualities,
+    },
+    targetUrl,
+    platform
+  );
+  if (durationMs) built.duration = Math.round(durationMs / 1000);
+  const pinner = asRecord(pin.pinner);
+  const pinnerName = asString(pinner.full_name) || asString(pinner.username);
+  if (pinnerName) built.uploader = pinnerName;
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
+async function runSocialTapProvider(
+  provider: ProviderEntry,
+  targetUrl: string,
+  platform: SupportedPlatform,
+  signal: AbortSignal
+): Promise<ProviderAttemptOutcome> {
+  const apiKey = process.env.SOCIALTAP_API_KEY?.trim();
+  const headers: Record<string, string> = apiKey ? { 'x-api-key': apiKey } : {};
+  const qualities: ParsedQuality[] = [];
+  let title: string | null = null;
+  let thumbnail: string | null = null;
+  let durationSec: number | null = null;
+  let uploader: string | null = null;
+
+  if (platform === 'instagram') {
+    const fetched = await fetchProviderJson(
+      provider,
+      `https://socialtap.dev/v1/instagram/post?url=${encodeURIComponent(targetUrl)}`,
+      signal,
+      headers
+    );
+    if (!fetched.ok) return fetched.outcome;
+    const data = asRecord(asRecord(fetched.data).data);
+    title = asString(data.caption)?.slice(0, 140) || null;
+    const durationMs = asNumber(data.duration_ms);
+    durationSec = durationMs ? Math.round(durationMs / 1000) : null;
+    uploader = asString(asRecord(data.author).username);
+    thumbnail = await validatedCdnUrl(data.thumbnail_url, ['cdninstagram.com', 'fbcdn.net']);
+    for (const itemRaw of asArray(data.media)) {
+      const item = asRecord(itemRaw);
+      const url = await validatedCdnUrl(item.url, ['cdninstagram.com', 'fbcdn.net']);
+      if (!url) continue;
+      const isVideo = asString(item.type)?.toLowerCase() === 'video';
+      const height = asNumber(item.height);
+      qualities.push({
+        label: isVideo
+          ? height
+            ? `${height}p (MP4)`
+            : 'جودة متاحة (MP4)'
+          : 'الصورة الأصلية الأعلى',
+        format: isVideo ? 'mp4' : 'jpg',
+        url,
+        height,
+        mode: isVideo ? 'video' : 'image',
+        size: asNumber(item.size_bytes),
+        hasAudio: isVideo ? true : undefined,
+      });
+    }
+  } else if (platform === 'youtube') {
+    const fetched = await fetchProviderJson(
+      provider,
+      `https://socialtap.dev/v1/youtube/download?url=${encodeURIComponent(targetUrl)}`,
+      signal,
+      headers
+    );
+    if (!fetched.ok) return fetched.outcome;
+    const data = asRecord(asRecord(fetched.data).data);
+    title = asString(data.title);
+    const durationMs = asNumber(data.duration_ms);
+    durationSec = durationMs ? Math.round(durationMs / 1000) : null;
+    uploader = asString(asRecord(data.channel).name);
+    thumbnail = await validatedCdnUrl(data.thumbnail_url, ['ytimg.com', 'ggpht.com']);
+    for (const fileRaw of asArray(data.files)) {
+      const file = asRecord(fileRaw);
+      const url = await validatedCdnUrl(file.url, ['googlevideo.com']);
+      if (!url) continue;
+      const type = asString(file.type)?.toLowerCase();
+      const height = asNumber(file.height);
+      const ext = (asString(file.container) || (type === 'audio' ? 'm4a' : 'mp4')).toLowerCase();
+      if (type === 'audio') {
+        qualities.push({
+          label: `تحميل الصوت (${ext.toUpperCase()})`,
+          format: ext,
+          url,
+          height: null,
+          mode: 'audio',
+          size: asNumber(file.size_bytes),
+        });
+      } else {
+        const videoOnly = file.is_video_only === true;
+        qualities.push({
+          label: `${height ? `${height}p` : 'جودة متاحة'} (${ext.toUpperCase()})${videoOnly ? ' — بدون صوت' : ''}`,
+          format: ext,
+          url,
+          height,
+          mode: 'video',
+          size: asNumber(file.size_bytes),
+          hasAudio: !videoOnly,
+        });
+      }
+    }
+  } else {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
+
+  if (!qualities.length) {
+    return { id: provider.id, ok: false, blocked: false, reason: 'parseFailed' };
+  }
+  const built = toExtractedMediaResult({ title, thumbnail, qualities }, targetUrl, platform);
+  if (durationSec) built.duration = durationSec;
+  if (uploader) built.uploader = uploader;
+  return { id: provider.id, ok: true, blocked: false, result: built };
+}
+
 async function executeProviderAttempt(
   provider: ProviderEntry,
   targetUrl: string,
@@ -1397,6 +1704,10 @@ async function executeProviderAttempt(
       ? TIKWM_TIMEOUT_MS
       : provider.strategy === 'loader_api'
       ? LOADER_POLL_TIMEOUT_MS
+      : provider.strategy === 'fxtwitter_api' ||
+        provider.strategy === 'pinterest_widget_api' ||
+        provider.strategy === 'socialtap_api'
+      ? JSON_API_TIMEOUT_MS
       : PER_ADAPTER_TIMEOUT_MS;
   const boundedTimeout = Math.max(800, Math.min(providerCap, remainingGlobalMs));
   const timer = setTimeout(() => controller.abort(), boundedTimeout);
@@ -1410,6 +1721,15 @@ async function executeProviderAttempt(
     }
     if (provider.strategy === 'loader_api') {
       return await runLoaderProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'fxtwitter_api') {
+      return await runFxTwitterProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'pinterest_widget_api') {
+      return await runPinterestWidgetProvider(provider, targetUrl, platform, controller.signal);
+    }
+    if (provider.strategy === 'socialtap_api') {
+      return await runSocialTapProvider(provider, targetUrl, platform, controller.signal);
     }
     return await runFormOrAjaxProvider(provider, targetUrl, platform, controller.signal);
   } catch (err) {
@@ -1760,9 +2080,12 @@ export async function runOrchestratedExtraction(
   if (phase === 'platform') {
     const platformKey: Exclude<RegistryPlatform, 'fallback'> | null =
       platform === 'web' ? null : platform;
-    const allPlatformProviders = platformKey
-      ? getProvidersForPlatform(platformKey, new Set())
-      : [];
+    const allPlatformProviders = (
+      platformKey ? getProvidersForPlatform(platformKey, new Set()) : []
+    ).filter(
+      // Unconfigured Cobalt can only fail; don't waste a batch slot on it.
+      (p) => p.strategy !== 'cobalt_api' || Boolean(process.env.COBALT_API_URL?.trim())
+    );
     const total = allPlatformProviders.length;
     const skippedByClient = allPlatformProviders.filter((p) =>
       excludeSet.has(p.id)
@@ -1770,7 +2093,9 @@ export async function runOrchestratedExtraction(
     const candidates = platformKey
       ? orderWithPriority(
           allPlatformProviders.filter((p) => !excludeSet.has(p.id)),
-          options.prioritizeProviderIds || []
+          platform === 'tiktok'
+            ? options.prioritizeProviderIds || []
+            : [...PROVEN_PROVIDER_IDS, ...(options.prioritizeProviderIds || [])]
         )
       : [];
 
@@ -1855,7 +2180,9 @@ export async function runOrchestratedExtraction(
   }
 
   // Phase 3: Global fallback batch racing (only invoked after platform tier fails)
-  const allFallbackProviders = getFallbackProviders(new Set());
+  const allFallbackProviders = getFallbackProviders(new Set()).filter(
+    (p) => p.strategy !== 'cobalt_api' || Boolean(process.env.COBALT_API_URL?.trim())
+  );
   const fbTotal = allFallbackProviders.length;
   const fbSkippedByClient = allFallbackProviders.filter((p) =>
     excludeSet.has(p.id)

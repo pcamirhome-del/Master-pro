@@ -110,7 +110,7 @@ const TOTAL_CLIENT_BUDGET_MS = 18500;
 const MAX_SKIP_IDS_SENT = 12;
 
 const UNSUPPORTED_PLATFORM_AR_MESSAGE =
-  'هذه المنصة (Facebook / Instagram / X / Pinterest / YouTube) غير مدعومة حالياً لاستخراج روابط التحميل المباشرة من الخوادم السحابية. يدعم الاستخراج المباشر حالياً TikTok فقط؛ يمكنك استخدام اختصار الآيفون كبديل.';
+  'Facebook غير مدعوم حالياً لاستخراج روابط التحميل المباشرة من الخوادم السحابية. الاستخراج المباشر يعمل لـ TikTok وX وPinterest، وبشكل تجريبي محدود الحصة لـ Instagram وYouTube؛ يمكنك استخدام اختصار الآيفون كبديل لفيسبوك.';
 
 function isTikTokUrl(rawUrl: string): boolean {
   try {
@@ -131,16 +131,7 @@ function isCurrentlyUnprovenPlatform(rawUrl: string): boolean {
     return (
       isExactHostOrSub(h, 'facebook.com') ||
       isExactHostOrSub(h, 'fb.watch') ||
-      isExactHostOrSub(h, 'fb.com') ||
-      isExactHostOrSub(h, 'instagram.com') ||
-      isExactHostOrSub(h, 'instagr.am') ||
-      isExactHostOrSub(h, 'twitter.com') ||
-      isExactHostOrSub(h, 'x.com') ||
-      isExactHostOrSub(h, 't.co') ||
-      isExactHostOrSub(h, 'pinterest.com') ||
-      isExactHostOrSub(h, 'pin.it') ||
-      isExactHostOrSub(h, 'youtube.com') ||
-      isExactHostOrSub(h, 'youtu.be')
+      isExactHostOrSub(h, 'fb.com')
     );
   } catch {
     return false;

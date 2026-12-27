@@ -3,6 +3,7 @@ import {
   classifyBlockReason,
   detectPlatformFromUrl,
   probeRemoteIsMedia,
+  probeSingleProvider,
   runOrchestratedExtraction,
 } from '../api/_lib/orchestrator.ts';
 import {
@@ -709,6 +710,101 @@ async function runTests() {
       globalThis.fetch = origFetch;
     }
   });
+
+  // Test 12: documented public JSON APIs (X / Pinterest / Instagram / YouTube)
+  await test('Test 12: public JSON API providers parse direct CDN media', async () => {
+    const origFetch = globalThis.fetch;
+    const json = (data: unknown) =>
+      new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = typeof input === 'string' ? input : input.toString();
+        if (u.includes('api.fxtwitter.com')) {
+          return json({
+            code: 200,
+            status: {
+              text: 'hello',
+              author: { screen_name: 'NASA' },
+              media: {
+                videos: [
+                  {
+                    duration: 30,
+                    thumbnail_url: 'https://pbs.twimg.com/thumb.jpg',
+                    formats: [
+                      { container: 'mp4', url: 'https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/1280x720/a.mp4' },
+                      { container: 'm3u8', url: 'https://video.twimg.com/ext_tw_video/1/pu/pl/a.m3u8' },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (u.includes('widgets.pinterest.com')) {
+          return json({
+            data: [
+              {
+                title: 'pin',
+                images: { orig: { url: 'https://i.pinimg.com/originals/a.jpg', height: 1920 } },
+                videos: {
+                  video_list: {
+                    V_720P: { url: 'https://v1.pinimg.com/videos/a.mp4', width: 1080, height: 1920, duration: 29000 },
+                    V_HLSV4: { url: 'https://v1.pinimg.com/videos/a.m3u8' },
+                  },
+                },
+                pinner: { full_name: 'Tester' },
+              },
+            ],
+          });
+        }
+        if (u.includes('socialtap.dev/v1/instagram')) {
+          return json({
+            data: {
+              caption: 'reel',
+              duration_ms: 13000,
+              author: { username: 'nasa' },
+              thumbnail_url: 'https://scontent.cdninstagram.com/t.jpg',
+              media: [
+                { type: 'video', url: 'https://scontent.cdninstagram.com/v.mp4', height: 1280 },
+              ],
+            },
+          });
+        }
+        if (u.includes('socialtap.dev/v1/youtube')) {
+          return json({
+            data: {
+              title: 'Me at the zoo',
+              duration_ms: 19000,
+              channel: { name: 'jawed' },
+              thumbnail_url: 'https://i.ytimg.com/vi/jNQXAC9IVRw/hq.jpg',
+              files: [
+                { type: 'video', container: 'mp4', height: 240, is_video_only: true, size_bytes: 433081, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=133' },
+                { type: 'audio', container: 'm4a', size_bytes: 309288, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=140' },
+              ],
+            },
+          });
+        }
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+
+      const fx = await probeSingleProvider('tw-10', 'https://x.com/NASA/status/2102748685792596449');
+      const pin = await probeSingleProvider('pi-10', 'https://www.pinterest.com/pin/543387511310747191/');
+      const ig = await probeSingleProvider('ig-08', 'https://www.instagram.com/reel/DggJ6HXJodo/');
+      const yt = await probeSingleProvider('yt-07', 'https://www.youtube.com/watch?v=jNQXAC9IVRw');
+      assert.equal(fx.ok, true, `fx ${JSON.stringify(fx)}`);
+      assert.equal(pin.ok, true, `pin ${JSON.stringify(pin)}`);
+      assert.equal(ig.ok, true, `ig ${JSON.stringify(ig)}`);
+      assert.equal(yt.ok, true, `yt ${JSON.stringify(yt)}`);
+      assert.ok(fx.qualities >= 1 && pin.qualities >= 1 && ig.qualities >= 1 && yt.qualities >= 2);
+      return `fx=${fx.qualities} pin=${pin.qualities} ig=${ig.qualities} yt=${yt.qualities} qualities`;
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
 
   const failed = results.filter((r) => !r.pass);
   console.log(`\nSUMMARY: ${results.length - failed.length}/${results.length} passed`);

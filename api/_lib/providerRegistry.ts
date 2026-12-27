@@ -12,7 +12,10 @@ export type ProviderStrategy =
   | 'tikwm_api'
   | 'form_ajax'
   | 'html_form'
-  | 'loader_api';
+  | 'loader_api'
+  | 'fxtwitter_api'
+  | 'pinterest_widget_api'
+  | 'socialtap_api';
 
 export interface ProviderEntry {
   /** Opaque internal identifier — never expose provider URL or brand name to UI. */
@@ -309,6 +312,22 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     urlFields: ['page', 'url'],
   },
 
+  {
+    id: 'tw-10',
+    url: 'https://api.fxtwitter.com',
+    strategy: 'fxtwitter_api',
+    platforms: ['twitter'],
+    latencyMs: 1238,
+    // Public JSON API v2 returning direct twimg MP4 variants for public posts
+  },
+  {
+    id: 'ig-08',
+    url: 'https://socialtap.dev',
+    strategy: 'socialtap_api',
+    platforms: ['instagram'],
+    latencyMs: 527,
+    // Documented JSON API; keyless quota is small, optional SOCIALTAP_API_KEY raises it
+  },
   // --- Instagram (7) ---
   {
     id: 'ig-01',
@@ -374,6 +393,14 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     urlFields: ['text_username', 'url'],
   },
 
+  {
+    id: 'pi-10',
+    url: 'https://widgets.pinterest.com',
+    strategy: 'pinterest_widget_api',
+    platforms: ['pinterest'],
+    latencyMs: 865,
+    // Public widget JSON API returning direct pinimg MP4 for public video pins
+  },
   // --- Pinterest (9 exclusive + shared-01 savethevideo.com = 10) ---
   {
     id: 'pi-01',
@@ -453,11 +480,19 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     urlFields: ['url'],
   },
 
+  {
+    id: 'yt-07',
+    url: 'https://socialtap.dev',
+    strategy: 'socialtap_api',
+    platforms: ['youtube'],
+    latencyMs: 2411,
+    // Documented JSON API; keyless quota is small, optional SOCIALTAP_API_KEY raises it
+  },
   // --- YouTube (6) ---
   {
     id: 'shared-03',
     url: 'https://cobalt.tools/',
-    platforms: ['youtube', 'fallback'],
+    platforms: ['facebook', 'tiktok', 'twitter', 'instagram', 'pinterest', 'youtube', 'fallback'],
     latencyMs: 154,
     strategy: 'cobalt_api',
   },

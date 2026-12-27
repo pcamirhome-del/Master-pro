@@ -35,8 +35,23 @@ interface ChangelogRelease {
 
 const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
-    version: '2.4.3',
+    version: '2.5.0',
     label: 'التحديث الحالي',
+    date: 'أحدث التعديلات',
+    entries: [
+      {
+        id: 'external-providers-v250',
+        title: 'مسارات تحميل خارجية جديدة',
+        description:
+          'إضافة مسارات خارجية مختبرة لـ X وPinterest بجودات مباشرة من مصدر الفيديو، ومسار تجريبي محدود الحصة لـ Instagram وYouTube، مع بقاء Facebook غير مدعوم سحابياً حالياً.',
+        icon: 'zap',
+        isNew: true,
+      },
+    ],
+  },
+  {
+    version: '2.4.3',
+    label: 'إصدار سابق',
     date: 'أحدث التعديلات',
     entries: [
       {
