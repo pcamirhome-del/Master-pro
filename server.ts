@@ -1,4 +1,5 @@
 import express, { type Request, type Response } from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
@@ -11,6 +12,7 @@ const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
@@ -44,9 +46,36 @@ async function startServer() {
   app.all('/api/scan', adapt(scanHandler));
 
   if (!isProd) {
+    // Clean up any stale dev-sw.js registered in browser preview so Vite's
+    // React Refresh preamble in index.html is always fetched fresh.
+    app.get('/dev-sw.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(`
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    for (const client of clients) {
+      client.navigate(client.url);
+    }
+  })());
+});
+`);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: { server: httpServer },
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -63,7 +92,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`MediaSafe Pro server listening on http://0.0.0.0:${PORT}`);
   });
 }

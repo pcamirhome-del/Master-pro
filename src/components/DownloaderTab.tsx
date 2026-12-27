@@ -16,6 +16,8 @@ import {
   ExternalLink,
   Image as ImageIcon,
   Info,
+  RefreshCw,
+  Smartphone,
 } from 'lucide-react';
 import { extractMediaUrl } from '../services/extractorApi';
 import {
@@ -56,6 +58,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [inspecting, setInspecting] = useState(false);
+  const [inspectStatus, setInspectStatus] = useState('جاري جلب الجودات المتاحة...');
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [clipboardHint, setClipboardHint] = useState<string | null>(null);
   const [inspected, setInspected] = useState<InspectedMedia | null>(null);
@@ -71,6 +74,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
   const [trimEnabled, setTrimEnabled] = useState(false);
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(0);
+  const [shortcutInfoOpen, setShortcutInfoOpen] = useState(false);
 
   const normalizePastedOrTypedUrl = (raw: string): string => {
     const trimmed = raw.trim();
@@ -96,13 +100,18 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     const seq = ++requestSeqRef.current;
     lastInspectedUrlRef.current = cleaned;
     setInspecting(true);
+    setInspectStatus('جاري جلب الجودات المتاحة...');
     setInspectError(null);
     setClipboardHint(null);
     setInspected(null);
     setThumbFailed(false);
 
     try {
-      const data = await extractMediaUrl(cleaned);
+      const data = await extractMediaUrl(cleaned, (statusMsg) => {
+        if (seq === requestSeqRef.current) {
+          setInspectStatus(statusMsg);
+        }
+      });
       if (seq !== requestSeqRef.current) return;
 
       if (
@@ -210,6 +219,61 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
     }
   };
 
+  const launchIosShortcut = (validUrl: string) => {
+    const shortcutUrl = `shortcuts://run-shortcut?name=MediaSafe&input=text&text=${encodeURIComponent(
+      validUrl
+    )}`;
+    window.location.href = shortcutUrl;
+  };
+
+  const handleShortcutHandoff = () => {
+    setInspectError(null);
+    setClipboardHint(null);
+
+    const typed = normalizePastedOrTypedUrl(urlInput);
+    if (typed) {
+      if (isValidHttpUrl(typed)) {
+        launchIosShortcut(typed);
+      } else {
+        setInspectError('يرجى إدخال رابط صحيح يبدأ بـ http:// أو https://');
+        inputRef.current?.focus();
+      }
+      return;
+    }
+
+    if (
+      !navigator.clipboard ||
+      typeof navigator.clipboard.readText !== 'function'
+    ) {
+      inputRef.current?.focus();
+      setClipboardHint('اضغط مطولاً داخل الخانة واختر لصق ثم أعد الضغط.');
+      return;
+    }
+
+    navigator.clipboard
+      .readText()
+      .then((text) => {
+        const cleaned = normalizePastedOrTypedUrl(text || '');
+        if (!cleaned) {
+          inputRef.current?.focus();
+          setClipboardHint('يرجى إدخال رابط الفيديو أولاً أو نسخه إلى الحافظة.');
+          return;
+        }
+        setUrlInput(cleaned);
+        if (isValidHttpUrl(cleaned)) {
+          launchIosShortcut(cleaned);
+        } else {
+          setInspectError(
+            'النص المنسوخ لا يحتوي على رابط صحيح يبدأ بـ http:// أو https://'
+          );
+        }
+      })
+      .catch(() => {
+        inputRef.current?.focus();
+        setClipboardHint('اضغط مطولاً داخل الخانة واختر لصق ثم أعد الضغط.');
+      });
+  };
+
   const selectedFormat = inspected?.formats.find(
     (f) => f.id === selectedFormatId
   );
@@ -310,6 +374,44 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
           </div>
         </form>
 
+        {/* Direct iOS Shortcuts Handoff */}
+        <div className="space-y-2 pt-0.5">
+          <button
+            type="button"
+            onClick={handleShortcutHandoff}
+            className="w-full min-h-[46px] flex items-center justify-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-emerald-200 hover:bg-emerald-500/25 active:scale-[0.98] transition-all cursor-pointer"
+          >
+            <Smartphone className="w-4 h-4 text-emerald-300 shrink-0" />
+            <Download className="w-4 h-4 text-emerald-300 shrink-0" />
+            <span>تحميل عبر اختصار الآيفون (بدون حظر)</span>
+          </button>
+
+          <div className="rounded-xl border border-sky-400/15 bg-[#040916]/45 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShortcutInfoOpen((v) => !v)}
+              aria-expanded={shortcutInfoOpen}
+              className="w-full min-h-[40px] px-3 py-2 flex items-center justify-between gap-2 text-right text-xs text-slate-300 hover:text-sky-200 transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>طريقة إعداد اختصار الآيفون (MediaSafe)</span>
+              </span>
+              {shortcutInfoOpen ? (
+                <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+              )}
+            </button>
+            {shortcutInfoOpen && (
+              <p className="px-3 pb-3 pt-1 border-t border-sky-400/10 text-xs text-slate-300 leading-relaxed">
+                أنشئ اختصاراً في تطبيق Shortcuts باسم MediaSafe يستقبل النص من
+                المدخلات ليتم التحميل عبر إنترنت هاتفك مباشرة.
+              </p>
+            )}
+          </div>
+        </div>
+
         {inspecting && (
           <div
             role="status"
@@ -318,7 +420,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
           >
             <div className="flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-sky-200">
               <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" />
-              <span>جاري فحص الرابط واستخراج الجودات الحقيقية...</span>
+              <span>{inspectStatus}</span>
             </div>
             <div className="flex flex-col sm:flex-row gap-3 animate-pulse">
               <div className="w-full sm:w-36 h-20 rounded-xl bg-sky-400/10 border border-sky-400/15 shrink-0" />
@@ -343,13 +445,26 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
         {inspectError && (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-xl border border-rose-500/50 bg-rose-950/55 p-3.5 text-xs sm:text-sm font-medium text-rose-100 shadow-[0_0_0_1px_rgba(244,63,94,0.2)]"
+            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-rose-500/50 bg-rose-950/55 p-3.5 text-xs sm:text-sm font-medium text-rose-100 shadow-[0_0_0_1px_rgba(244,63,94,0.2)]"
           >
-            <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-            <div className="space-y-0.5">
-              <div className="font-bold text-rose-300">تعذر استخراج الجودات</div>
-              <p className="leading-relaxed">{inspectError}</p>
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-bold text-rose-300">تعذر استخراج الجودات</div>
+                <p className="leading-relaxed">{inspectError}</p>
+              </div>
             </div>
+            {isValidHttpUrl(normalizePastedOrTypedUrl(urlInput)) && (
+              <button
+                type="button"
+                onClick={() => void runInspect(urlInput)}
+                disabled={inspecting}
+                className="min-h-[44px] px-4 rounded-xl border border-rose-400/45 bg-rose-500/20 text-rose-100 text-xs sm:text-sm font-bold hover:bg-rose-500/30 active:scale-[0.98] transition-all inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className="w-4 h-4 shrink-0" />
+                <span>إعادة المحاولة</span>
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -429,6 +544,7 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
                     href={inspected.webpage_url}
                     target="_blank"
                     rel="noopener noreferrer"
+                    referrerPolicy="no-referrer"
                     className="min-h-[44px] px-4 rounded-xl border border-sky-400/35 bg-sky-500/15 text-sky-200 text-xs sm:text-sm font-semibold hover:bg-sky-500/25 inline-flex items-center justify-center gap-2"
                   >
                     <ExternalLink className="w-4 h-4 shrink-0" />
@@ -735,7 +851,24 @@ export const DownloaderTab: React.FC<DownloaderTabProps> = ({
                   </div>
 
                   {job.errorMessage && (
-                    <p className="text-xs text-rose-300">{job.errorMessage}</p>
+                    <div className="space-y-2">
+                      <p className="text-xs text-rose-300 leading-relaxed">
+                        {job.errorMessage}
+                      </p>
+                      {job.status === 'error' && isValidHttpUrl(job.directUrl) && (
+                        <a
+                          href={job.directUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          referrerPolicy="no-referrer"
+                          download
+                          className="min-h-[44px] w-full rounded-xl border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/25 inline-flex items-center justify-center gap-2 transition-colors"
+                        >
+                          <ExternalLink className="w-4 h-4 shrink-0" />
+                          <span>تحميل مباشر من المصدر</span>
+                        </a>
+                      )}
+                    </div>
                   )}
 
                   <div className="grid grid-cols-2 gap-2 pt-1">

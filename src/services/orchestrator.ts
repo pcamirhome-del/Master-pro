@@ -1,0 +1,412 @@
+import type { InspectedMedia } from '../types/media';
+
+type ExtractionPhase = 'primary' | 'platform' | 'fallback';
+type CircuitState = 'closed' | 'open' | 'half-open';
+
+interface CircuitRecord {
+  state: CircuitState;
+  failures: number;
+  successes: number;
+  cooldownUntil: number;
+  avgLatencyMs: number;
+}
+
+type CircuitMap = Record<string, CircuitRecord>;
+
+interface ExtractApiMeta {
+  succeededId?: string | null;
+  failedIds?: string[];
+  blockedIds?: string[];
+  phase?: ExtractionPhase;
+  latencyMs?: number;
+}
+
+interface ExtractApiResponse extends InspectedMedia {
+  succeededId?: string | null;
+  failedIds?: string[];
+  blockedIds?: string[];
+  _meta?: ExtractApiMeta;
+}
+
+interface ExtractApiFailure {
+  error?: string;
+  succeededId?: null;
+  failedIds?: string[];
+  blockedIds?: string[];
+  nextOffset?: number;
+  hasMoreInPhase?: boolean;
+  deadlineReached?: boolean;
+}
+
+const CIRCUIT_STORAGE_KEY = 'mediasafe-provider-cb-v1';
+const COOLDOWN_MS = 45 * 60 * 1000; // 45 minutes
+const FAILURE_THRESHOLD = 2;
+const BATCH_SIZE = 3;
+const PHASE_TIMEOUT_MS = 9500;
+const TOTAL_CLIENT_BUDGET_MS = 22000;
+
+export const STATUS_INITIAL = 'جاري جلب الجودات المتاحة...';
+export const STATUS_FALLBACK = 'جاري المحاولة عبر مسار بديل...';
+
+const DEFAULT_ERROR_MESSAGE =
+  'تعذر استخراج جودات التحميل لهذا الرابط حالياً بسبب خصوصية الفيديو أو قيود الحماية من السحابة. تأكد أن المقطع عام ثم اضغط «إعادة المحاولة».';
+
+function loadCircuitMap(): CircuitMap {
+  try {
+    const raw = window.localStorage.getItem(CIRCUIT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const now = Date.now();
+    const map = parsed as CircuitMap;
+    // Automatically transition Open -> Half-Open once the 45-minute cooldown elapses
+    for (const [id, rec] of Object.entries(map)) {
+      if (!rec || typeof rec !== 'object') continue;
+      if (rec.state === 'open' && rec.cooldownUntil <= now) {
+        map[id] = { ...rec, state: 'half-open' };
+      } else if (!rec.state) {
+        map[id] = {
+          state: rec.cooldownUntil > now ? 'open' : 'closed',
+          failures: rec.failures || 0,
+          successes: rec.successes || 0,
+          cooldownUntil: rec.cooldownUntil || 0,
+          avgLatencyMs: rec.avgLatencyMs || 0,
+        };
+      }
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function saveCircuitMap(map: CircuitMap): void {
+  try {
+    window.localStorage.setItem(CIRCUIT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/** Returns opaque provider IDs currently in the Open state (within 45m cooldown). */
+function getSkipIds(map: CircuitMap): string[] {
+  const now = Date.now();
+  return Object.entries(map)
+    .filter(([, rec]) => rec.state === 'open' && rec.cooldownUntil > now)
+    .map(([id]) => id);
+}
+
+function getPrioritizedIds(map: CircuitMap): string[] {
+  return Object.entries(map)
+    .filter(([, rec]) => rec.state === 'closed' && rec.successes > 0)
+    .sort((a, b) => {
+      if (b[1].successes !== a[1].successes) return b[1].successes - a[1].successes;
+      return (a[1].avgLatencyMs || 9999) - (b[1].avgLatencyMs || 9999);
+    })
+    .map(([id]) => id);
+}
+
+function recordOutcome(
+  map: CircuitMap,
+  opts: {
+    succeededId?: string | null;
+    latencyMs?: number;
+    failedIds?: string[];
+    blockedIds?: string[];
+  }
+): void {
+  const now = Date.now();
+  let dirty = false;
+
+  const winner = opts.succeededId;
+  if (winner && winner !== 'native-direct' && winner !== 'yt-official-meta') {
+    const prev = map[winner] || {
+      state: 'closed' as CircuitState,
+      failures: 0,
+      successes: 0,
+      cooldownUntil: 0,
+      avgLatencyMs: opts.latencyMs || 500,
+    };
+    const nextAvg =
+      prev.successes > 0 && opts.latencyMs
+        ? Math.round(prev.avgLatencyMs * 0.7 + opts.latencyMs * 0.3)
+        : opts.latencyMs || prev.avgLatencyMs;
+
+    // Success transitions Closed or Half-Open -> Closed
+    map[winner] = {
+      state: 'closed',
+      failures: 0,
+      successes: prev.successes + 1,
+      cooldownUntil: 0,
+      avgLatencyMs: nextAvg,
+    };
+    dirty = true;
+  }
+
+  for (const id of opts.failedIds || []) {
+    const prev = map[id] || {
+      state: 'closed' as CircuitState,
+      failures: 0,
+      successes: 0,
+      cooldownUntil: 0,
+      avgLatencyMs: 0,
+    };
+    const failures = prev.failures + 1;
+    // Half-Open failure immediately re-opens for another 45m cooldown;
+    // Closed opens after FAILURE_THRESHOLD consecutive failures.
+    const shouldOpen = prev.state === 'half-open' || failures >= FAILURE_THRESHOLD;
+    map[id] = {
+      ...prev,
+      state: shouldOpen ? 'open' : 'closed',
+      failures,
+      cooldownUntil: shouldOpen ? now + COOLDOWN_MS : 0,
+    };
+    dirty = true;
+  }
+
+  for (const id of opts.blockedIds || []) {
+    const prev = map[id] || {
+      state: 'closed' as CircuitState,
+      failures: 0,
+      successes: 0,
+      cooldownUntil: 0,
+      avgLatencyMs: 0,
+    };
+    map[id] = {
+      ...prev,
+      state: 'open',
+      failures: prev.failures + 1,
+      cooldownUntil: now + COOLDOWN_MS,
+    };
+    dirty = true;
+  }
+
+  if (dirty) {
+    saveCircuitMap(map);
+  }
+}
+
+async function callExtractPhase(
+  url: string,
+  phase: ExtractionPhase,
+  circuitMap: CircuitMap,
+  batchOffset: number,
+  timeoutMs: number
+): Promise<
+  | { ok: true; data: ExtractApiResponse }
+  | { ok: false; data: ExtractApiFailure; status: number }
+> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch('/api/extract', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url,
+        phase,
+        skipIds: getSkipIds(circuitMap),
+        prioritizeProviderIds: getPrioritizedIds(circuitMap),
+        batchOffset,
+        batchSize: BATCH_SIZE,
+      }),
+      signal: controller.signal,
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return { ok: true, data: json as ExtractApiResponse };
+    }
+    return { ok: false, data: json as ExtractApiFailure, status: res.status };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function detectIsWebOnly(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return !(
+      h.includes('facebook.com') ||
+      h.includes('fb.watch') ||
+      h.includes('fb.com') ||
+      h.includes('tiktok.com') ||
+      h.includes('twitter.com') ||
+      h.includes('x.com') ||
+      h.includes('t.co') ||
+      h.includes('instagram.com') ||
+      h.includes('instagr.am') ||
+      h.includes('youtube.com') ||
+      h.includes('youtu.be') ||
+      h.includes('pinterest.') ||
+      h.includes('pin.it')
+    );
+  } catch {
+    return true;
+  }
+}
+
+export async function orchestrateExtraction(
+  url: string,
+  onStatus?: (message: string) => void
+): Promise<InspectedMedia> {
+  const circuitMap = loadCircuitMap();
+  const startedAt = Date.now();
+  const remaining = () => TOTAL_CLIENT_BUDGET_MS - (Date.now() - startedAt);
+
+  onStatus?.(STATUS_INITIAL);
+
+  let metadataOnlyCandidate: InspectedMedia | null = null;
+  let lastErrorMessage = DEFAULT_ERROR_MESSAGE;
+
+  // Phase 1: Native direct extractor + official YouTube metadata preview if available
+  try {
+    const primaryRes = await callExtractPhase(
+      url,
+      'primary',
+      circuitMap,
+      0,
+      Math.min(PHASE_TIMEOUT_MS, Math.max(3000, remaining()))
+    );
+    if (primaryRes.ok) {
+      const { _meta, succeededId, failedIds, blockedIds, ...media } = primaryRes.data;
+      recordOutcome(circuitMap, {
+        succeededId: succeededId ?? _meta?.succeededId,
+        failedIds: failedIds ?? _meta?.failedIds,
+        blockedIds: blockedIds ?? _meta?.blockedIds,
+        latencyMs: _meta?.latencyMs,
+      });
+
+      if (media.formats && media.formats.length > 0) {
+        return media;
+      }
+      if (media.metadataOnly || media.embedUrl) {
+        metadataOnlyCandidate = media;
+      }
+    } else {
+      if (primaryRes.status === 400) {
+        throw new Error(primaryRes.data.error || 'الرابط غير صالح.');
+      }
+      if (primaryRes.data.error) {
+        lastErrorMessage = primaryRes.data.error;
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('الرابط غير صالح')) {
+      throw err;
+    }
+  }
+
+  // Phase 2: Platform-specific staggered racing (batches of up to 3 parallel providers)
+  const isWebOnly = detectIsWebOnly(url);
+  if (!isWebOnly && remaining() > 2500) {
+    onStatus?.(STATUS_FALLBACK);
+    let offset = 0;
+
+    for (let step = 0; step < 4 && remaining() > 2000; step++) {
+      try {
+        const res = await callExtractPhase(
+          url,
+          'platform',
+          circuitMap,
+          offset,
+          Math.min(PHASE_TIMEOUT_MS, remaining())
+        );
+
+        if (res.ok) {
+          const { _meta, succeededId, failedIds, blockedIds, ...media } = res.data;
+          recordOutcome(circuitMap, {
+            succeededId: succeededId ?? _meta?.succeededId,
+            failedIds: failedIds ?? _meta?.failedIds,
+            blockedIds: blockedIds ?? _meta?.blockedIds,
+            latencyMs: _meta?.latencyMs,
+          });
+          if (media.formats && media.formats.length > 0) {
+            return metadataOnlyCandidate
+              ? {
+                  ...media,
+                  title: metadataOnlyCandidate.title || media.title,
+                  thumbnail: metadataOnlyCandidate.thumbnail || media.thumbnail,
+                  duration: metadataOnlyCandidate.duration || media.duration,
+                  uploader: metadataOnlyCandidate.uploader || media.uploader,
+                  embedUrl: metadataOnlyCandidate.embedUrl,
+                  metadataOnly: false,
+                  notice: null,
+                }
+              : media;
+          }
+        } else {
+          recordOutcome(circuitMap, {
+            failedIds: res.data.failedIds,
+            blockedIds: res.data.blockedIds,
+          });
+          if (res.data.error) lastErrorMessage = res.data.error;
+          if (!res.data.hasMoreInPhase || res.data.deadlineReached) break;
+          offset = res.data.nextOffset ?? offset + BATCH_SIZE;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  // Phase 3: Global fallback layer (only after platform layer fails)
+  if (remaining() > 2000) {
+    onStatus?.(STATUS_FALLBACK);
+    let fbOffset = 0;
+
+    for (let step = 0; step < 2 && remaining() > 1800; step++) {
+      try {
+        const res = await callExtractPhase(
+          url,
+          'fallback',
+          circuitMap,
+          fbOffset,
+          Math.min(PHASE_TIMEOUT_MS, remaining())
+        );
+
+        if (res.ok) {
+          const { _meta, succeededId, failedIds, blockedIds, ...media } = res.data;
+          recordOutcome(circuitMap, {
+            succeededId: succeededId ?? _meta?.succeededId,
+            failedIds: failedIds ?? _meta?.failedIds,
+            blockedIds: blockedIds ?? _meta?.blockedIds,
+            latencyMs: _meta?.latencyMs,
+          });
+          if (media.formats && media.formats.length > 0) {
+            return metadataOnlyCandidate
+              ? {
+                  ...media,
+                  title: metadataOnlyCandidate.title || media.title,
+                  thumbnail: metadataOnlyCandidate.thumbnail || media.thumbnail,
+                  duration: metadataOnlyCandidate.duration || media.duration,
+                  uploader: metadataOnlyCandidate.uploader || media.uploader,
+                  embedUrl: metadataOnlyCandidate.embedUrl,
+                  metadataOnly: false,
+                  notice: null,
+                }
+              : media;
+          }
+        } else {
+          recordOutcome(circuitMap, {
+            failedIds: res.data.failedIds,
+            blockedIds: res.data.blockedIds,
+          });
+          if (res.data.error) lastErrorMessage = res.data.error;
+          if (!res.data.hasMoreInPhase || res.data.deadlineReached) break;
+          fbOffset = res.data.nextOffset ?? fbOffset + BATCH_SIZE;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  if (metadataOnlyCandidate) {
+    return metadataOnlyCandidate;
+  }
+
+  throw new Error(lastErrorMessage || DEFAULT_ERROR_MESSAGE);
+}

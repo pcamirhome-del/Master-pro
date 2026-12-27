@@ -1,6 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
-  extractMediaMetadata,
+  UNIFIED_EXTRACTION_FAILURE_MESSAGE,
+  runOrchestratedExtraction,
+  type ExtractionPhase,
+} from './_lib/orchestrator.ts';
+import {
   parseYouTubeVideoId,
   type ExtractedMediaResult,
 } from './_lib/extractors.ts';
@@ -76,33 +80,24 @@ async function fetchYouTubeOfficialMetadata(
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
-    if (!res.ok) {
-      return null;
-    }
+    if (!res.ok) return null;
     const payload = (await res.json()) as { items?: YouTubeDataApiItem[] };
     const item = payload.items?.[0];
-    if (!item) {
-      return null;
-    }
-
-    const title = item.snippet?.title?.trim() || 'فيديو يوتيوب';
-    const uploader = item.snippet?.channelTitle?.trim() || 'YouTube';
-    const thumbnail = pickBestThumbnail(item.snippet?.thumbnails, videoId);
-    const duration = parseIso8601Duration(item.contentDetails?.duration);
+    if (!item) return null;
 
     return {
       id: videoId,
-      title,
-      thumbnail,
-      duration,
-      uploader,
+      title: item.snippet?.title?.trim() || 'فيديو يوتيوب',
+      thumbnail: pickBestThumbnail(item.snippet?.thumbnails, videoId),
+      duration: parseIso8601Duration(item.contentDetails?.duration),
+      uploader: item.snippet?.channelTitle?.trim() || 'YouTube',
       webpage_url: webpageUrl,
       extractor: 'YouTube Data API v3',
       mediaType: 'video',
       embedUrl: `https://www.youtube.com/embed/${videoId}`,
       metadataOnly: true,
       notice:
-        'تم جلب البيانات الرسمية للفيديو عبر YouTube Data API v3 بنجاح، بينما يقيّد يوتيوب سحب روابط البث المباشر (MP4) من خوادم السحابة.',
+        'تم جلب البيانات الرسمية للفيديو بنجاح، بينما يقيّد يوتيوب سحب روابط البث المباشر (MP4) من خوادم السحابة.',
       formats: [],
     };
   } catch {
@@ -110,6 +105,18 @@ async function fetchYouTubeOfficialMetadata(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function sanitizeIdList(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  return input
+    .filter((v): v is string => typeof v === 'string' && /^[a-z0-9-]{2,24}$/i.test(v))
+    .slice(0, 64);
+}
+
+function parsePhase(raw: unknown): ExtractionPhase {
+  if (raw === 'platform' || raw === 'fallback') return raw;
+  return 'primary';
 }
 
 export default async function handler(
@@ -135,69 +142,97 @@ export default async function handler(
   }
 
   const targetUrl = validUrl.toString();
+  const requestStartedAt = Date.now();
+  const phase = parsePhase(req.body?.phase);
+  const skipIds = sanitizeIdList(req.body?.skipIds ?? req.body?.excludeProviderIds);
+  const prioritizeProviderIds = sanitizeIdList(req.body?.prioritizeProviderIds);
+  const batchOffset = Math.max(0, Math.min(60, Number(req.body?.batchOffset) || 0));
+  const batchSize = Math.max(1, Math.min(3, Number(req.body?.batchSize) || 3));
+
   const host = validUrl.hostname.toLowerCase();
   const isYouTube = host.includes('youtube.com') || host.includes('youtu.be');
   const youtubeApiKey = process.env.YOUTUBE_API_KEY?.trim();
 
-  if (isYouTube && youtubeApiKey) {
+  // Official YouTube Data API v3 metadata during primary phase (non-blocking)
+  let officialMeta: ExtractedMediaResult | null = null;
+  if (phase === 'primary' && isYouTube && youtubeApiKey) {
     const videoId = parseYouTubeVideoId(targetUrl);
     if (!videoId) {
       return res.status(422).json({
         error: 'لم يتم التعرف على معرّف فيديو يوتيوب في الرابط.',
+        succeededId: null,
+        failedIds: [],
+        blockedIds: [],
       });
     }
-
-    const officialMeta = await fetchYouTubeOfficialMetadata(
+    officialMeta = await fetchYouTubeOfficialMetadata(
       videoId,
       targetUrl,
       youtubeApiKey
     );
-
-    if (officialMeta) {
-      let streamTimeout: ReturnType<typeof setTimeout> | null = null;
-      try {
-        const streamResult = await Promise.race([
-          extractMediaMetadata(targetUrl),
-          new Promise<null>((resolve) => {
-            streamTimeout = setTimeout(() => resolve(null), 8000);
-          }),
-        ]);
-        if (streamResult && streamResult.formats && streamResult.formats.length > 0) {
-          return res.status(200).json({
-            ...streamResult,
-            title: officialMeta.title,
-            thumbnail: officialMeta.thumbnail || streamResult.thumbnail,
-            duration: officialMeta.duration || streamResult.duration,
-            uploader: officialMeta.uploader || streamResult.uploader,
-            embedUrl: officialMeta.embedUrl,
-            metadataOnly: false,
-            notice: null,
-          });
-        }
-      } catch {
-        // Cloud datacenter IPs are commonly restricted by YouTube for raw streams;
-        // return official YouTube Data API v3 metadata + embed preview without faking formats.
-      } finally {
-        if (streamTimeout) clearTimeout(streamTimeout);
-      }
-      return res.status(200).json(officialMeta);
-    }
   }
 
   try {
-    const result = await extractMediaMetadata(targetUrl);
-    if (!result.formats || result.formats.length === 0) {
-      return res.status(422).json({
-        error:
-          'لم يتم العثور على جودات فيديو أو صوت متاحة للتحميل لهذا الرابط. قد يكون المحتوى خاصاً أو محمياً.',
+    const outcome = await runOrchestratedExtraction(targetUrl, {
+      phase,
+      skipIds,
+      prioritizeProviderIds,
+      batchOffset,
+      batchSize,
+      requestStartedAt,
+    });
+
+    if (outcome.ok) {
+      const merged = officialMeta
+        ? {
+            ...outcome.payload,
+            title: officialMeta.title,
+            thumbnail: officialMeta.thumbnail || outcome.payload.thumbnail,
+            duration: officialMeta.duration || outcome.payload.duration,
+            uploader: officialMeta.uploader || outcome.payload.uploader,
+            embedUrl: officialMeta.embedUrl,
+            metadataOnly: false,
+            notice: null,
+          }
+        : outcome.payload;
+      return res.status(200).json(merged);
+    }
+
+    // Return lightweight official preview metadata on primary miss for YouTube
+    if (officialMeta) {
+      return res.status(200).json({
+        ...officialMeta,
+        succeededId: 'yt-official-meta',
+        failedIds: outcome.payload.failedIds,
+        blockedIds: outcome.payload.blockedIds,
+        _meta: {
+          succeededId: 'yt-official-meta',
+          failedIds: outcome.payload.failedIds,
+          blockedIds: outcome.payload.blockedIds,
+          phase: 'primary',
+          latencyMs: Date.now() - requestStartedAt,
+        },
       });
     }
-    return res.status(200).json(result);
-  } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : 'تعذر استخراج بيانات الوسائط من هذا الرابط.';
-    return res.status(422).json({ error: message });
+
+    return res.status(422).json(outcome.payload);
+  } catch {
+    if (officialMeta) {
+      return res.status(200).json({
+        ...officialMeta,
+        succeededId: 'yt-official-meta',
+        failedIds: [],
+        blockedIds: [],
+      });
+    }
+    return res.status(422).json({
+      error: UNIFIED_EXTRACTION_FAILURE_MESSAGE,
+      succeededId: null,
+      failedIds: [],
+      blockedIds: [],
+      nextOffset: batchOffset + batchSize,
+      hasMoreInPhase: false,
+      phase,
+    });
   }
 }

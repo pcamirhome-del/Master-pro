@@ -1,4 +1,3 @@
-import { buildDownloadUrl } from './extractorApi';
 import { processMediaLocally } from './ffmpegEngine';
 import {
   appendChunk,
@@ -28,45 +27,6 @@ function mergeUint8Arrays(arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
     offset += arr.byteLength;
   }
   return merged;
-}
-
-const PROXY_REQUIRED_HOST_SUFFIXES = [
-  'youtube.com',
-  'youtu.be',
-  'googlevideo.com',
-  'tiktok.com',
-  'tiktokcdn.com',
-  'tiktokcdn-us.com',
-  'tiktokcdn-eu.com',
-  'tiktokv.com',
-  'byteoversea.com',
-  'ibytedtos.com',
-  'instagram.com',
-  'cdninstagram.com',
-  'fbcdn.net',
-  'facebook.com',
-  'twimg.com',
-  'x.com',
-  'twitter.com',
-];
-
-function requiresProxyRelay(job: DownloadJob): boolean {
-  if (
-    job.clientHint === 'tiktok' ||
-    job.clientHint === 'ios' ||
-    job.clientHint === 'android' ||
-    Boolean(job.cookieToken)
-  ) {
-    return true;
-  }
-  try {
-    const host = new URL(job.directUrl).hostname.toLowerCase();
-    return PROXY_REQUIRED_HOST_SUFFIXES.some(
-      (s) => host === s || host.endsWith(`.${s}`)
-    );
-  } catch {
-    return true;
-  }
 }
 
 export function pauseDownloadJob(jobId: string): void {
@@ -121,50 +81,32 @@ export async function startOrResumeDownload(
   await saveJob(currentJob);
   callbacks.onJobUpdate(currentJob);
 
-  const proxyStreamUrl = buildDownloadUrl({
-    directUrl: currentJob.directUrl,
-    filename: currentJob.title,
-    ext: currentJob.ext || (currentJob.mode === 'audio' ? 'mp3' : 'mp4'),
-    clientHint: currentJob.clientHint,
-    cookieToken: currentJob.cookieToken,
-  });
-
   try {
     const headers: Record<string, string> = {};
     if (downloadedBytes > 0) {
       headers['Range'] = `bytes=${downloadedBytes}-`;
     }
 
-    let response: Response | null = null;
-    if (!requiresProxyRelay(currentJob)) {
-      try {
-        const directRes = await fetch(currentJob.directUrl, {
-          headers,
-          mode: 'cors',
-          signal: controller.signal,
-        });
-        if (directRes.ok || directRes.status === 206) {
-          response = directRes;
-        }
-      } catch (directErr) {
-        if (directErr instanceof DOMException && directErr.name === 'AbortError') {
-          throw directErr;
-        }
-        // Cross-origin server lacks CORS headers; fall back transparently to /api/download
-        response = null;
-      }
-    }
-
-    if (!response) {
-      response = await fetch(proxyStreamUrl, {
+    let response: Response;
+    try {
+      response = await fetch(currentJob.directUrl, {
         headers,
+        mode: 'cors',
         signal: controller.signal,
       });
+    } catch (directErr) {
+      if (directErr instanceof DOMException && directErr.name === 'AbortError') {
+        throw directErr;
+      }
+      throw new Error(
+        'المصدر لا يسمح بسحب الملف مباشرة داخل المتصفح (سياسة CORS). اضغط على «تحميل مباشر من المصدر» لحفظه فوراً على جهازك.'
+      );
     }
 
     if (!response.ok && response.status !== 206) {
-      const errBody = await response.json().catch(() => ({}));
-      throw new Error(errBody.error || `فشل التحميل (${response.status})`);
+      throw new Error(
+        `رفض المصدر تحميل الملف مباشرة (${response.status}). يمكنك استخدام زر «تحميل مباشر من المصدر».`
+      );
     }
 
     if (response.status === 200 && downloadedBytes > 0) {

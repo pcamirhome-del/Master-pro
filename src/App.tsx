@@ -5,6 +5,8 @@ import {
   Home,
   WifiOff,
   CheckCircle2,
+  Loader2,
+  RefreshCw,
   X,
 } from 'lucide-react';
 import { DownloaderTab } from './components/DownloaderTab';
@@ -12,6 +14,7 @@ import { HomeBrowserTab } from './components/HomeBrowserTab';
 import { LibraryTab } from './components/LibraryTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { usePWAUpdate } from './hooks/usePWAUpdate';
 import {
   cancelDownloadJob,
   cleanupAllActiveDownloads,
@@ -55,6 +58,7 @@ function extractSharedUrlFromLocation(): string {
 
 export default function App() {
   const isOnline = useOnlineStatus();
+  const { hasUpdate, updating, applyUpdate } = usePWAUpdate();
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
@@ -340,7 +344,22 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {hasUpdate && (
+              <button
+                type="button"
+                onClick={applyUpdate}
+                disabled={updating}
+                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl border border-amber-400/55 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30 active:scale-[0.98] transition-all text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-65"
+              >
+                {updating ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <RefreshCw className="w-4 h-4 shrink-0" />
+                )}
+                <span>{updating ? 'جاري التحديث...' : 'يوجد تحديث'}</span>
+              </button>
+            )}
             <PWAInstallButton />
           </div>
         </div>
